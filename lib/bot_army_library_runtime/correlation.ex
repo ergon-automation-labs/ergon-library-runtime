@@ -76,8 +76,45 @@ defmodule BotArmyLibraryRuntime.Correlation do
   """
   def inject_into_headers(headers) when is_list(headers) do
     current_or_new = current() || generate()
-    [{"x-correlation-id", current_or_new} | headers]
+    [{"x-correlation-id", current_or_new} | source_headers() ++ headers]
   end
 
   def inject_into_headers(headers), do: headers
+
+  @doc """
+  Who is sending: `x-source-bot` (the bot's `BOT_NAME`) and `x-source-node` (its BEAM node).
+
+  NATS carries no sender identity, so without these a receiver can say what arrived but not
+  who sent it. A header that cannot be resolved is left out rather than guessed, and this
+  never raises: a publish must not fail because a label could not be read.
+  """
+  @spec source_headers() :: [{String.t(), String.t()}]
+  def source_headers do
+    bot = BotArmyLibraryRuntime.ConfigLoader.get("BOT_NAME")
+    node = Atom.to_string(node())
+
+    [{"x-source-bot", bot}, {"x-source-node", node}]
+    |> Enum.filter(fn {_name, value} ->
+      is_binary(value) and value not in ["", "nonode@nohost"]
+    end)
+  rescue
+    _ -> []
+  catch
+    _kind, _reason -> []
+  end
+
+  @doc "The sender named in a message's headers: `%{bot:, node:}`, with nil for what is absent."
+  @spec source_from_headers(term()) :: %{bot: String.t() | nil, node: String.t() | nil}
+  def source_from_headers(headers) do
+    pairs = if is_list(headers), do: headers, else: []
+
+    find = fn name ->
+      Enum.find_value(pairs, fn
+        {key, value} when is_binary(value) -> if key == name, do: value
+        _ -> nil
+      end)
+    end
+
+    %{bot: find.("x-source-bot"), node: find.("x-source-node")}
+  end
 end

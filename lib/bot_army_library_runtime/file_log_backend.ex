@@ -35,9 +35,12 @@ defmodule BotArmyLibraryRuntime.FileLogBackend do
   @impl :gen_event
   def handle_event({level, _gl, {Logger, msg, ts, meta}}, state) do
     line = Logger.Formatter.format(state.formatter, level, msg, ts, meta)
-    File.write(state.path, line, [:append])
+
+    # Offload synchronous File I/O to the LogWriter to prevent blocking the Logger process.
+    GenServer.cast(BotArmyLibraryRuntime.LogWriter, {:write, state.path, line})
+
     if level == :error and is_binary(state.err_path) do
-      File.write(state.err_path, line, [:append])
+      GenServer.cast(BotArmyLibraryRuntime.LogWriter, {:write, state.err_path, line})
     end
 
     {:ok, state}
@@ -73,6 +76,11 @@ defmodule BotArmyLibraryRuntime.FileLogBackend do
 
       case File.touch(path) do
         :ok ->
+          # Start the async writer before adding the backend.
+          # We use a simple start_link here; in a full app it would be in the supervisor,
+          # but FileLogBackend is an optional add-on.
+          BotArmyLibraryRuntime.LogWriter.start_link([])
+
           # The {Module, opts} tuple here IS the init payload — pass the
           # keyword opts directly (init/1 fetches :path).
           Logger.add_backend({__MODULE__, path: path, err_path: err_path})

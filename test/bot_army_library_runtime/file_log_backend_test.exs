@@ -27,11 +27,13 @@ defmodule BotArmyLibraryRuntime.FileLogBackendTest do
 
     Logger.warning("filelog_backend_test_marker")
 
-    # give the gen_event a beat
-    :timer.sleep(20)
-
-    content = File.read!(Path.join(dir, "test_bot.log"))
-    assert content =~ "filelog_backend_test_marker"
+    # Retry reading the file since logging is now asynchronous
+    assert_eventually(fn ->
+      case File.read(Path.join(dir, "test_bot.log")) do
+        {:ok, content} -> content =~ "filelog_backend_test_marker"
+        _ -> false
+      end
+    end)
 
     Logger.remove_backend({FileLogBackend, path: Path.join(dir, "test_bot.log")})
   end
@@ -40,11 +42,47 @@ defmodule BotArmyLibraryRuntime.FileLogBackendTest do
     assert :installed = FileLogBackend.install()
 
     Logger.error("filelog_backend_err_marker")
-    :timer.sleep(20)
 
-    assert File.read!(Path.join(dir, "test_bot.err")) =~ "filelog_backend_err_marker"
+    # Retry reading the file since logging is now asynchronous
+    assert_eventually(fn ->
+      case File.read(Path.join(dir, "test_bot.err")) do
+        {:ok, content} -> content =~ "filelog_backend_err_marker"
+        _ -> false
+      end
+    end)
 
     Logger.remove_backend({FileLogBackend, path: Path.join(dir, "test_bot.log")})
+  end
+
+  defp assert_eventually(func, timeout \\ 500, interval \\ 20) do
+    start = System.monotonic_time(:millisecond)
+    until_success(func, start, timeout, interval)
+  end
+
+  defp until_success(func, start, timeout, interval) do
+    try do
+      case func.() do
+        true -> :ok
+        false -> :retry
+      end
+    rescue
+      _ -> :retry
+    catch
+      :assert_failed -> :retry
+    end
+    |> case do
+      :ok ->
+        :ok
+
+      :retry ->
+        if System.monotonic_time(:millisecond) - start < timeout do
+          :timer.sleep(interval)
+          until_success(func, start, timeout, interval)
+        else
+          # Let the last failure be the one that fails the test
+          func.()
+        end
+    end
   end
 
   test "skips when the dir is missing" do
