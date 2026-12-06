@@ -44,6 +44,17 @@ defmodule BotArmyLibraryRuntime.Registry do
   # announce_presence/3 for the 2026-10-19 measurement that motivated it.
   @presence_min_interval_ms 5_000
 
+  # A bot's @subjects lists what it answers, not what it sends — the registry is
+  # one-sided because of that (18 publish declarations against 662 request_reply,
+  # measured 2026-12-06). No listener can be asked to declare a sender's side, so
+  # the sender's side is declared by the code that does the sending: this module
+  # publishes the presence heartbeat, therefore it declares the publish.
+  @presence_publish %{
+    subject: @registry_presence_subject,
+    type: :publish,
+    description: "Registry heartbeat: this bot publishes its presence here"
+  }
+
   # ───────────────────────────────────────────────────────────────────────────
   # Capability API
   # ───────────────────────────────────────────────────────────────────────────
@@ -785,6 +796,34 @@ defmodule BotArmyLibraryRuntime.Registry do
     }
   end
 
+  @doc false
+  # The presence payload the rest of the fleet reads. Pure so the declaring side
+  # is testable without a broker, like presence_announce_due?/3.
+  def presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms) do
+    %{
+      "bot_name" => bot_name,
+      "version" => version,
+      "subjects" => subjects |> declaring_presence_publish() |> Enum.map(&format_subject/1),
+      "heartbeat_at" => heartbeat_at_unix_ms
+    }
+  end
+
+  # Only this module knows the bot publishes presence, so only this module can
+  # say so. A bot that already declares it keeps its own wording.
+  defp declaring_presence_publish(subjects) do
+    if Enum.any?(subjects, &(subject_name(&1) == @registry_presence_subject)) do
+      subjects
+    else
+      [@presence_publish | subjects]
+    end
+  end
+
+  defp subject_name(subject) when is_map(subject),
+    do: Map.get(subject, :subject) || Map.get(subject, "subject")
+
+  defp subject_name(subject) when is_binary(subject), do: subject
+  defp subject_name(_), do: nil
+
   defp format_subject(subject) do
     base = %{
       "subject" => subject.subject,
@@ -1319,12 +1358,7 @@ defmodule BotArmyLibraryRuntime.Registry do
     # die between the status broadcast and this cast being handled, and
     # Gnat.pub/3 on a dead pid raises an exit that would take the Registry down.
     if state.connection && Process.alive?(state.connection) do
-      payload = %{
-        "bot_name" => bot_name,
-        "version" => version,
-        "subjects" => Enum.map(subjects, &format_subject/1),
-        "heartbeat_at" => heartbeat_at_unix_ms
-      }
+      payload = presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms)
 
       case Jason.encode(payload) do
         {:ok, body} ->
