@@ -213,12 +213,16 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   """
   @spec publish(pid() | atom() | nil, String.t(), binary(), keyword()) :: :ok | {:error, term()}
   def publish(conn, subject, payload, opts \\ []) do
+    {limit, opts} = Keyword.pop(opts, :max_payload)
+
     if connection_alive?(conn) do
-      case Gnat.pub(conn, subject, payload, opts) do
-        :ok -> :ok
-        {:ok, _} -> :ok
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:unexpected, other}}
+      with :ok <- check_size(conn, subject, payload, opts, limit) do
+        case Gnat.pub(conn, subject, payload, opts) do
+          :ok -> :ok
+          {:ok, _} -> :ok
+          {:error, reason} -> {:error, reason}
+          other -> {:error, {:unexpected, other}}
+        end
       end
     else
       {:error, :not_connected}
@@ -286,6 +290,85 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
     error -> {:error, error}
   catch
     :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  # A NATS server answers any publish larger than its `max_payload` by closing the whole
+  # connection ("Maximum Payload Violation"), and every request in flight on it dies with it
+  # (FIELD_NOTES, 2026-10-21). So the size is checked here, beside the publish, against the
+  # limit the server announced, and an oversize message is refused as an error the caller can
+  # read instead of being sent. The budget is 90% of `max_payload`: the rest is the subject,
+  # headers and framing, which this check counts too.
+  @default_max_payload 1_048_576
+  @budget_share 0.9
+
+  @doc """
+  The most bytes (subject, headers and payload together) `publish/4` will send on `conn`.
+
+  90% of the `max_payload` the server announced to this connection, or of #{@default_max_payload}
+  when the connection cannot say. Pass `max_payload` to override the server's number.
+  """
+  @spec payload_budget(pid() | atom() | nil, non_neg_integer() | nil) :: pos_integer()
+  def payload_budget(conn, limit \\ nil) do
+    trunc((limit || server_max_payload(conn)) * @budget_share)
+  end
+
+  defp check_size(conn, subject, payload, opts, limit) do
+    size = frame_size(subject, payload, Keyword.get(opts, :headers))
+    budget = payload_budget(conn, limit)
+
+    if size <= budget do
+      :ok
+    else
+      Logger.error(
+        "[NATS] refused to publish #{size} bytes to #{subject}: over the #{budget} byte budget " <>
+          "(90% of the server's max_payload); sending it would close the connection"
+      )
+
+      {:error, {:payload_too_large, size, budget}}
+    end
+  end
+
+  @doc false
+  def frame_size(subject, payload, headers) do
+    byte_size(to_string(subject)) + iodata_size(payload) + header_size(headers)
+  end
+
+  defp iodata_size(data) when is_binary(data), do: byte_size(data)
+  defp iodata_size(data), do: IO.iodata_length(data)
+
+  defp header_size(headers) when is_list(headers) and headers != [] do
+    Enum.reduce(headers, 12, fn
+      {k, v}, acc -> acc + iodata_size(to_string(k)) + iodata_size(to_string(v)) + 4
+      _other, acc -> acc
+    end)
+  end
+
+  defp header_size(_headers), do: 0
+
+  # The limit the server announced is recorded once, when this module starts a real Gnat
+  # connection, and publish/4 only looks it up. It never sends a message to a process it was
+  # handed: a stand-in connection in a test answers `:server_info` with a crash, and the
+  # check must not be able to take down the caller it is protecting. A connection nobody
+  # recorded (a stand-in, or one started elsewhere) gets the 1 MiB default, which both
+  # brokers use.
+  defp server_max_payload(conn) do
+    :persistent_term.get({__MODULE__, :max_payload, conn}, @default_max_payload)
+  end
+
+  defp remember_max_payload(pid, starter) do
+    if starter == (&Gnat.start_link/1) do
+      case Gnat.server_info(pid) do
+        %{max_payload: max} when is_integer(max) and max > 0 ->
+          :persistent_term.put({__MODULE__, :max_payload, pid}, max)
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  catch
+    :exit, _ -> :ok
   end
 
   defp connection_alive?(nil), do: false
@@ -540,6 +623,7 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
           {:ok, pid} ->
             # Monitor the Gnat process so we detect crashes and handle reconnection
             Process.monitor(pid)
+            remember_max_payload(pid, starter)
             {:ok, pid}
 
           {:error, reason} ->
