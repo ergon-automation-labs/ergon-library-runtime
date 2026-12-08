@@ -9,6 +9,22 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
   what subjects this bot handles (request/reply and subscriptions).
 
   Re-registers with ConnectionRegistry on reconnect so subscriptions are always active.
+
+  ## A door that a standby can shut
+
+  `bot.<name>.health` is one subject on one broker, so a bot deployed on two nodes gets
+  **two answers** to every probe: request/reply callers keep whichever arrives first and
+  Gnat logs `got a response for a request, but that is no longer registered` for the
+  other. A node that serves nothing while claiming `"status":"healthy"` is worse than
+  that — it is a liveness signal from a process, not from a bot (see
+  `docs/runbooks/KNOWN_ISSUE_STANDBY_BOT_LIES_ABOUT_WRITES.md`).
+
+  So the door can be shut: `close/0` unsubscribes both subjects and keeps them shut across
+  reconnects, `open/0` subscribes again, and `enabled: false` starts the responder with the
+  door already shut. The caller that knows whether it serves (a leader election) decides;
+  the responder only knows how to close. Terminating the process would *not* have been
+  enough: a subscription belongs to the connection process, so a killed responder leaves
+  its sid behind and every later promote/demote cycle would stack another dead one.
   """
 
   use GenServer
@@ -36,6 +52,24 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
     GenServer.cast(__MODULE__, {:register_subjects, subjects})
   end
 
+  @doc """
+  Stop answering `bot.<name>.health` and `bot.<name>.subjects`.
+
+  Called by a standby so the fleet sees exactly one answer per probe. Idempotent, and the
+  door stays shut across disconnects and reconnects.
+  """
+  def close, do: GenServer.call(__MODULE__, :close)
+
+  @doc """
+  Answer again after `close/0`.
+
+  Called on promotion. Idempotent when the door is already open.
+  """
+  def open, do: GenServer.call(__MODULE__, :open)
+
+  @doc "Whether the door is open. Public so a caller can assert what it closed."
+  def serving?, do: GenServer.call(__MODULE__, :serving?)
+
   @impl true
   def init(opts) do
     bot_name = Keyword.fetch!(opts, :bot_name)
@@ -52,13 +86,54 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
       subjects: [],
       connection: nil,
       health_subscription: nil,
-      subjects_subscription: nil
+      subjects_subscription: nil,
+      # A standby starts with the door shut: opening it for a millisecond and closing it
+      # again is the duplicate answer this option exists to prevent.
+      serving: Keyword.get(opts, :enabled, true)
     }
 
-    {:ok, state, {:continue, :connect}}
+    if state.serving do
+      {:ok, state, {:continue, :connect}}
+    else
+      {:ok, state}
+    end
   end
 
   @impl true
+  def handle_call(:close, _from, %{serving: false} = state), do: {:reply, :ok, state}
+
+  def handle_call(:close, _from, state) do
+    unsubscribed = unsubscribe_all(state)
+    Logger.info("[Health] Door closed: not answering #{state.health_subject}")
+    {:reply, :ok, %{unsubscribed | serving: false}}
+  end
+
+  def handle_call(:open, _from, %{serving: true} = state), do: {:reply, :ok, state}
+
+  def handle_call(:open, _from, state) do
+    Logger.info("[Health] Door opened: answering #{state.health_subject}")
+    {:reply, :ok, %{state | serving: true}, {:continue, :connect}}
+  end
+
+  def handle_call(:serving?, _from, state), do: {:reply, state.serving, state}
+
+  # Both sids are dropped through the connection that owns them. A sid left behind would
+  # deliver to a pid that no longer answers (and would stack on every role change).
+  defp unsubscribe_all(%{connection: nil} = state),
+    do: %{state | health_subscription: nil, subjects_subscription: nil}
+
+  defp unsubscribe_all(state) do
+    Enum.each([state.health_subscription, state.subjects_subscription], fn
+      nil -> :ok
+      sid -> Gnat.unsub(state.connection, sid)
+    end)
+
+    %{state | health_subscription: nil, subjects_subscription: nil}
+  end
+
+  @impl true
+  def handle_continue(:connect, %{serving: false} = state), do: {:noreply, state}
+
   def handle_continue(:connect, state) do
     case BotArmyLibraryRuntime.NATS.Connection.start_link([]) do
       {:error, {:already_started, _}} ->
@@ -116,19 +191,23 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
 
   @impl true
   def handle_info({:msg, %{topic: topic, reply_to: reply_to}}, state) when not is_nil(reply_to) do
-    payload =
-      cond do
-        topic == state.health_subject ->
-          build_health_response(state)
+    if state.serving do
+      payload =
+        cond do
+          topic == state.health_subject ->
+            build_health_response(state)
 
-        topic == state.subjects_subject ->
-          build_subjects_response(state)
+          topic == state.subjects_subject ->
+            build_subjects_response(state)
 
-        true ->
-          Jason.encode!(%{"ok" => false, "error" => "unknown_subject"})
-      end
+          true ->
+            Jason.encode!(%{"ok" => false, "error" => "unknown_subject"})
+        end
 
-    Gnat.pub(state.connection, reply_to, payload)
+      Gnat.pub(state.connection, reply_to, payload)
+    end
+
+    # A shut door answers nothing, even if a stale sid still delivers here.
     {:noreply, state}
   end
 

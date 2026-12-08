@@ -188,6 +188,46 @@ defmodule BotArmyLibraryRuntime.Health.ResponderTest do
 
   defp check_processes([]), do: :ok
 
+  describe "the door a standby shuts" do
+    test "enabled: false starts with the door shut and no subscription attempt" do
+      pid = start_supervised!({Responder, bot_name: :shut_bot, enabled: false, version: "0.0.1-test"})
+      Process.sleep(50)
+
+      refute Responder.serving?()
+      state = :sys.get_state(pid)
+      assert state.health_subscription == nil
+      assert state.subjects_subscription == nil
+    end
+
+    test "close/0 shuts the door and open/0 reopens it; both are idempotent" do
+      start_supervised!({Responder, bot_name: :toggle_bot, version: "0.0.1-test"})
+      Process.sleep(50)
+
+      assert :ok = Responder.close()
+      assert :ok = Responder.close()
+      refute Responder.serving?()
+
+      assert :ok = Responder.open()
+      assert :ok = Responder.open()
+      assert Responder.serving?()
+    end
+
+    test "a shut door is not reopened by a reconnect" do
+      pid = start_supervised!({Responder, bot_name: :reconnect_bot, version: "0.0.1-test"})
+      Process.sleep(50)
+
+      Responder.close()
+      # The reconnect paths the responder already trusted: a status flap and the retry timer.
+      send(pid, {:nats, :connected})
+      send(pid, :reconnect)
+      Process.sleep(100)
+
+      refute Responder.serving?()
+      state = :sys.get_state(pid)
+      assert state.health_subscription == nil
+    end
+  end
+
   defp check_processes(process_names) do
     all_alive =
       Enum.all?(process_names, fn name ->
