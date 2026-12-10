@@ -540,9 +540,46 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
         # transient network error must not flip leadership.
         Logger.warning("[LeaderElection:#{state.service}] lease renew failed: #{inspect(reason)}")
 
-        confirm_or_keep(state)
+        case rejected_sequence(reason) do
+          nil ->
+            confirm_or_keep(state)
+
+          store_seq ->
+            # Name the revision in the log. It is NOT adopted blindly: CAS is a fence,
+            # and adopting a rival's sequence on rejection turns "exactly one primary"
+            # into "the loser writes on the next tick" (the race test caught precisely
+            # that). The heal stays where it was — a confirmed read — but a wedge now
+            # says which revision it is stuck behind.
+            Logger.warning(
+              "[LeaderElection:#{state.service}] renew stuck behind store sequence " <>
+                "#{store_seq} (local revision #{inspect(state.lease_revision)})"
+            )
+
+            confirm_or_keep(state)
+        end
     end
   end
+
+  @doc """
+  The revision a rejected CAS names, or `nil` when the error says nothing about one.
+
+  JetStream answers `wrong last sequence: 2409950`; that number is the store's own
+  current sequence for the subject. It is logged, never adopted on sight — adopting a
+  rejection's sequence would let a losing candidate write on the next tick (see the
+  "two primaries race" test).
+  """
+  def rejected_sequence({:cas_rejected, %{"description" => description}})
+      when is_binary(description) do
+    case Regex.run(~r/wrong last sequence:?\s*(\d+)/, description) do
+      [_, seq] -> String.to_integer(seq)
+      _ -> nil
+    end
+  end
+
+  def rejected_sequence({:cas_rejected, description}) when is_binary(description),
+    do: rejected_sequence({:cas_rejected, %{"description" => description}})
+
+  def rejected_sequence(_), do: nil
 
   defp handle_lease_tick(state) do
     case lease_read(state) do
