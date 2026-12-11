@@ -30,6 +30,19 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
     %{agent: agent}
   end
 
+  # Poll to a deadline. A test that asserts a timer fired must not also assert that the
+  # scheduler ran it on time.
+  defp eventually(fun, deadline_ms \\ 2_000, step_ms \\ 25) do
+    Enum.reduce_while(1..div(deadline_ms, step_ms), false, fn _, _ ->
+      if fun.() do
+        {:halt, true}
+      else
+        Process.sleep(step_ms)
+        {:cont, false}
+      end
+    end)
+  end
+
   defp start_election(service, opts, agent) do
     default_opts = [
       service: service,
@@ -167,10 +180,10 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
 
       assert LeaderElection.leader?("test_force_ttl") == true
 
-      # force_expire fires at ~50ms; give the check loop a moment
-      Process.sleep(250)
-
-      assert LeaderElection.leader?("test_force_ttl") == false
+      # The override is bounded at 50ms. Assert the bound, not the timer's
+      # punctuality: poll to a deadline instead of sleeping a fixed 250ms against a
+      # 150ms timer (that version failed one run in five on a loaded machine).
+      assert eventually(fn -> LeaderElection.leader?("test_force_ttl") == false end)
       assert LeaderElection.get_status("test_force_ttl").forced_node == nil
     end
   end

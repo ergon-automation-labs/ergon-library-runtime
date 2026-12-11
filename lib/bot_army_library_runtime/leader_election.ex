@@ -325,6 +325,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   def handle_info(:check_role, %{mode: :kv} = state) do
     # One loop: every arrival schedules the next.
     Process.send_after(self(), :check_role, jittered(state.lease_probe_ms))
+    state = expire_force_if_due(state)
 
     if is_nil(state.conn) do
       # Broker down: freeze — no reads, no role changes.
@@ -338,6 +339,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   def handle_info(:check_role, state) do
     # Heartbeat-lease fallback (also the pre-setup mode == nil path)
     Process.send_after(self(), :check_role, jittered(state.check_interval_ms))
+    state = expire_force_if_due(state)
 
     stale = heartbeat_stale?(state)
     state = %{state | stale_checks: if(stale, do: state.stale_checks + 1, else: 0)}
@@ -363,16 +365,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   def handle_info(:publish_heartbeat, state), do: {:noreply, state}
 
   @impl true
-  def handle_info(:force_expire, state) do
-    if forced_expired?(state) do
-      Logger.warning("[LeaderElection:#{state.service}] Force override expired")
-
-      {:noreply,
-       apply_role(%{state | forced_node: nil, forced_expires_at: nil, lease_revision: nil})}
-    else
-      {:noreply, state}
-    end
-  end
+  def handle_info(:force_expire, state), do: {:noreply, expire_force_if_due(state)}
 
   @impl true
   def handle_info({:acquire, expected_seq}, state) do
@@ -435,6 +428,27 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
     end
 
     {:noreply, apply_role(%{state | forced_node: forced_node, forced_expires_at: expires_at})}
+  end
+
+  # The override is TTL-bounded because a lost "clear" must never strand a bad
+  # decision forever. `:force_expire` alone cannot promise that: it is one one-shot
+  # timer, and a timer that is late, lost, or starved behind a loaded scheduler leaves
+  # the override in force until someone sends another one. Checking at tick cadence as
+  # well makes the bound hold by *two* mechanisms, which is what a bound needs — the
+  # same reason the kill switch expires on its own.
+  #
+  # The test for this used to sleep a fixed 250 ms against a 150 ms timer and failed
+  # one run in five on a loaded machine; it now polls to a deadline. Both halves are
+  # deliberate: the election must expire the override, and the test must not assert a
+  # scheduler's punctuality.
+  defp expire_force_if_due(state) do
+    if forced_expired?(state) do
+      Logger.warning("[LeaderElection:#{state.service}] Force override expired")
+
+      apply_role(%{state | forced_node: nil, forced_expires_at: nil, lease_revision: nil})
+    else
+      state
+    end
   end
 
   defp forced_expired?(state) do
