@@ -140,12 +140,45 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
     end
   end
 
-  # Returns the APPLIED role (single source of truth — what callbacks fired
-  # against), not a live recomputation.
+  @doc """
+  The applied role — what callbacks have actually fired against: `:primary`,
+  `:standby`, or `:unknown` when no live election is registered for `service`.
+
+  Read from a cache the election writes ONLY when the role changes, so this never
+  blocks and never queues behind lease I/O. Until 2026-12-11 it was a 5s
+  `GenServer.call/3` into the process that performs lease reads, with the timeout
+  folded into `false`: a primary whose renewals were wedged reported itself a
+  standby and stopped serving its subjects for fourteen minutes while it still held
+  the lease (gtd, 2026-12-10T22:41Z). A node that cannot be told its role is not a
+  standby — see `docs/agent/FIELD_NOTES.md`.
+
+  `:unknown` means "nothing to ask", not "standby": a caller must keep the role it
+  already had.
+  """
+  @spec role(term()) :: :primary | :standby | :unknown
+  def role(service) do
+    case :persistent_term.get({__MODULE__, service}, :unknown) do
+      {pid, role} -> if Process.alive?(pid), do: role, else: :unknown
+      _ -> :unknown
+    end
+  end
+
+  @doc """
+  `true` / `false` when the election answered, `:unknown` when there is nothing to
+  ask (see `role/1`).
+
+  `:unknown` is deliberately NOT `false`: `if leader?()` is now a bug in a caller
+  that can act on it, because a node must keep the role it last had rather than
+  demote itself on a failed lookup. Use `role/1` and say what `:unknown` means for
+  you.
+  """
+  @spec leader?(term()) :: boolean() | :unknown
   def leader?(service) do
-    GenServer.call(name_for(service), :leader?, 5_000)
-  catch
-    :exit, _ -> false
+    case role(service) do
+      :primary -> true
+      :standby -> false
+      :unknown -> :unknown
+    end
   end
 
   def get_status(service) do
@@ -167,6 +200,13 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   # ───────────────────────────────────────────────────────────────────────────
   # GenServer
   # ───────────────────────────────────────────────────────────────────────────
+
+  @impl true
+  def terminate(_reason, state) do
+    # A restarted election must not inherit the role its predecessor had.
+    :persistent_term.erase({__MODULE__, state.service})
+    :ok
+  end
 
   @impl true
   def init(opts) do
@@ -1286,6 +1326,18 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       state.heartbeat_timeout_ms
   end
 
+  # `role/1` is a cache read, so it can never queue behind a lease request. Written
+  # only when the applied role changes (the abandoned 2026-12-11 attempt refreshed it
+  # from the lease tick and defeated force override: the tick's opinion overwrote a
+  # forced role). Keyed by the owning pid so a dead election answers `:unknown`
+  # instead of a stale role.
+  defp cache_role(state) do
+    :persistent_term.put(
+      {__MODULE__, state.service},
+      {self(), role_atom(state.is_leader == true)}
+    )
+  end
+
   defp apply_role(state) do
     new_is_leader = compute_role(state) == :primary
 
@@ -1298,6 +1350,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
 
       publish_event(new_state, "role_change")
       schedule_reannounce(new_state)
+      cache_role(new_state)
       run_on_role_change(new_state.on_role_change, role_atom(new_is_leader), 0, new_state)
     else
       state

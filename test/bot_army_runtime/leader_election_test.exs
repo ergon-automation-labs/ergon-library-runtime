@@ -124,7 +124,9 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
         {:msg, %{topic: "bot.test_force.leader.force", body: Jason.encode!(%{"node" => "air"})}}
       )
 
-      assert LeaderElection.leader?("test_force") == true
+      # `role/1` reads a cache, so it carries no mailbox barrier: the `send` above is
+      # not ordered against it. Poll instead (2026-12-11).
+      assert eventually(fn -> LeaderElection.leader?("test_force") == true end)
       assert LeaderElection.get_status("test_force").forced_node == "air"
     end
 
@@ -138,7 +140,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
          %{topic: "bot.test_force_standby.leader.force", body: Jason.encode!(%{"node" => "mini"})}}
       )
 
-      assert LeaderElection.leader?("test_force_standby") == false
+      assert eventually(fn -> LeaderElection.leader?("test_force_standby") == false end)
     end
 
     test "clearing the override resumes default_role-driven logic", %{agent: agent} do
@@ -150,7 +152,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
          %{topic: "bot.test_force_clear.leader.force", body: Jason.encode!(%{"node" => "mini"})}}
       )
 
-      assert LeaderElection.leader?("test_force_clear") == false
+      assert eventually(fn -> LeaderElection.leader?("test_force_clear") == false end)
 
       send(
         :"Elixir.BotArmyLibraryRuntime.LeaderElection.test_force_clear",
@@ -158,7 +160,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
          %{topic: "bot.test_force_clear.leader.force", body: Jason.encode!(%{"node" => nil})}}
       )
 
-      assert LeaderElection.leader?("test_force_clear") == true
+      assert eventually(fn -> LeaderElection.leader?("test_force_clear") == true end)
     end
 
     test "force override expires after force_ttl_ms", %{agent: agent} do
@@ -178,7 +180,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
          %{topic: "bot.test_force_ttl.leader.force", body: Jason.encode!(%{"node" => "air"})}}
       )
 
-      assert LeaderElection.leader?("test_force_ttl") == true
+      assert eventually(fn -> LeaderElection.leader?("test_force_ttl") == true end)
 
       # The override is bounded at 50ms. Assert the bound, not the timer's
       # punctuality: poll to a deadline instead of sleeping a fixed 250ms against a
