@@ -49,25 +49,26 @@ defmodule BotArmyLibraryRuntime.Health.ResponderLeaseTest do
       end
     end
 
-    defp start_election(port, service) do
+    defp start_election(port, service, opts \\ []) do
       {:ok, gnat} = Gnat.start_link(%{host: "localhost", port: port})
       {:ok, conn_server} = TestConnServer.start_link(gnat)
 
-      {:ok, pid} =
-        LeaderElection.start_link(
-          # No `:name` override: the health door looks the election up by the
-          # registered production name, so the test must register the same one.
-          service: service,
-          node_name: "air",
-          default_role: :primary,
-          on_role_change: {__MODULE__, :noop_callback, []},
-          connection_server: conn_server,
-          lease_ttl_ms: 300,
-          lease_probe_ms: 100,
-          acquire_jitter_max_ms: 25,
-          heartbeat_timeout_ms: 150,
-          check_interval_ms: 100
-        )
+      base = [
+        # No `:name` override: the health door looks the election up by the
+        # registered production name, so the test must register the same one.
+        service: service,
+        node_name: "air",
+        default_role: :primary,
+        on_role_change: {__MODULE__, :noop_callback, []},
+        connection_server: conn_server,
+        lease_ttl_ms: 300,
+        lease_probe_ms: 100,
+        acquire_jitter_max_ms: 25,
+        heartbeat_timeout_ms: 150,
+        check_interval_ms: 100
+      ]
+
+      {:ok, pid} = LeaderElection.start_link(base ++ opts)
 
       on_exit(fn ->
         if Process.alive?(pid), do: GenServer.stop(pid)
@@ -85,8 +86,11 @@ defmodule BotArmyLibraryRuntime.Health.ResponderLeaseTest do
       assert Responder.lease_status(%{lease_service: "responder_lease_ok"}) == :ok
     end
 
+    @tag :capture_log
     test "an undecodable lease reports degraded and names the read", %{port: port} do
-      {gnat, _pid} = start_election(port, "responder_lease_corrupt")
+      # `heal: false`: with healing on the corrupt window lasts one tick and the door
+      # would (correctly) be back to :ok. This test is about the report.
+      {gnat, _pid} = start_election(port, "responder_lease_corrupt", heal: false)
       Process.sleep(400)
       assert Responder.lease_status(%{lease_service: "responder_lease_corrupt"}) == :ok
 

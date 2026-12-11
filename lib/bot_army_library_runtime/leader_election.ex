@@ -103,6 +103,14 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   # and told nobody. One identical rejection is noise; three is a stuck node.
   @wedge_threshold 3
 
+  # Healing a record that will not decode: bounded. A corrupt lease is not a rival,
+  # and it can never be renewed against, so the only safe move is to write a fresh
+  # record — fenced on the corrupt message's sequence so a valid record that appeared
+  # a millisecond ago is not deleted. After this many attempts the node stops and
+  # says so instead of logging the same line forever (2026-12-10: fourteen minutes of
+  # identical rejections, no page, no repair).
+  @heal_max_attempts 3
+
   # Force override auto-expiry (same philosophy as the army kill switch:
   # a lost "clear" must never strand a bad decision forever)
   @force_ttl_ms 15 * 60_000
@@ -200,9 +208,17 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       wedge_rejections: 0,
       wedge_since: nil,
       wedge_paged_seq: nil,
+      heal_attempts: 0,
+      heal_gave_up: false,
+      # :ok | {:error, reason} — what the last lease read actually returned.
+      lease_last_read: :ok,
       # Test seam, like `connection_server`: where a page is published. Defaults to
       # the army bus; a test hands over a function that uses its own connection.
       publish: Keyword.get(opts, :publish, &Publisher.publish/2),
+      # Healing an undecodable lease can legitimately be unavailable (a read-only
+      # store, a policy that forbids DEL, an operator freeze). `heal: false` models
+      # exactly that: the record stays broken, so the wedge alarm is the only voice.
+      heal_enabled: Keyword.get(opts, :heal, true),
       last_heartbeat_ms: System.monotonic_time(:millisecond),
       last_heartbeat_node: nil,
       stale_checks: 0,
@@ -262,7 +278,8 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
          renew_failures: state.renew_failures,
          wedged_sequence: state.wedge_seq,
          wedge_rejections: state.wedge_rejections
-       }
+       },
+       lease_read: state.lease_last_read
      }, state}
   end
 
@@ -653,6 +670,13 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
           attempt_acquire(state, 0)
         end
 
+      {:error, {:corrupt_lease, seq}} ->
+        # A standby heals too. If the primary died while the record was undecodable,
+        # every node is stuck and nobody else is going to repair it — and the heal's
+        # fences (delete at the corrupt sequence, write at the tombstone's) keep two
+        # healers from clobbering each other.
+        heal_corrupt_lease(state, seq)
+
       {:error, reason} ->
         # Broker trouble: freeze (no role change), probe again on next tick.
         Logger.debug("[LeaderElection:#{state.service}] lease read failed: #{inspect(reason)}")
@@ -780,19 +804,129 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
         # permanent loop.
         {:noreply, %{state | lease_revision: nil}}
 
+      {:error, {:corrupt_lease, seq}} ->
+        # A record that will not decode is not a rival and cannot be renewed
+        # against: it is unknown, and unknown has one safe move — write a fresh
+        # record. Say it first; the silent branch here is what made 2026-12-10's
+        # outage opaque (fourteen minutes of "wrong last sequence", nobody told).
+        heal_corrupt_lease(state, seq)
+
       {:error, reason} ->
-        # Say it. The silent branch here is what made 2026-12-10's outage opaque:
-        # the record had been overwritten with a single space, every re-read failed
-        # to decode it, and the log showed only "lease renew failed: wrong last
-        # sequence" — so the one fact that explained it (the record is unreadable,
-        # not held by a rival) never appeared.
         Logger.warning(
-          "[LeaderElection:#{state.service}] lease re-read failed: #{inspect(reason)} — " <>
+          "[LeaderElection:#{state.service}] lease re-read failed: #{reason_text(reason)} — " <>
             "holding revision #{inspect(state.lease_revision)} with no way to heal it"
         )
 
         {:noreply, state}
     end
+  end
+
+  # The ladder, measured on a real broker 2026-12-11:
+  #   * a tombstone (KV DEL) keeps the subject's sequence — `Expected-Last-Subject-Sequence: 0`
+  #     is REJECTED after a delete (`wrong last sequence: 69`);
+  #   * a write fenced on the tombstone's sequence is accepted.
+  # So: delete the undecodable message fenced on ITS sequence, then write fenced on
+  # the tombstone's. Both fences come from the store, not from a rejection's text.
+  defp heal_corrupt_lease(%{heal_enabled: false} = state, seq) do
+    Logger.warning(
+      "[LeaderElection:#{state.service}] lease re-read failed: corrupt_lease — " <>
+        "holding revision #{inspect(state.lease_revision)} with no way to heal it " <>
+        "(healing disabled; undecodable record at sequence #{seq})"
+    )
+
+    {:noreply, state}
+  end
+
+  defp heal_corrupt_lease(state, seq) do
+    attempts = state.heal_attempts + 1
+
+    Logger.warning(
+      "[LeaderElection:#{state.service}] lease re-read failed: corrupt_lease — " <>
+        "holding revision #{inspect(state.lease_revision)}; " <>
+        "heal attempt #{attempts}/#{@heal_max_attempts} (undecodable record at sequence #{seq})"
+    )
+
+    if attempts > @heal_max_attempts do
+      Logger.error(
+        "[LeaderElection:#{state.service}] lease heal GAVE UP after #{@heal_max_attempts} " <>
+          "attempts: the record at sequence #{seq} cannot be decoded and cannot be " <>
+          "replaced. This node keeps revision #{inspect(state.lease_revision)} and " <>
+          "cannot renew it; the record needs an operator (kv-put #{state.kv_bucket} " <>
+          "#{state.kv_bucket} #{state.service} '<json>')."
+      )
+
+      {:noreply, %{state | heal_attempts: attempts, heal_gave_up: true}}
+    else
+      do_heal(state, seq, attempts)
+    end
+  end
+
+  defp do_heal(state, seq, attempts) do
+    case lease_delete(state, seq) do
+      {:ok, tombstone_seq} ->
+        {result, state} = write_lease(state, tombstone_seq)
+
+        case result do
+          {:ok, new_seq} ->
+            Logger.warning(
+              "[LeaderElection:#{state.service}] lease HEALED: deleted the undecodable " <>
+                "record at sequence #{seq} and wrote a fresh lease at #{new_seq}"
+            )
+
+            # The record is now one we wrote ourselves, so it is provably decodable:
+            # clear the read fault, or a healed node advertises a corruption that no
+            # longer exists (the same lie as not reporting it at all).
+            {:noreply,
+             %{
+               state
+               | lease_revision: new_seq,
+                 heal_attempts: 0,
+                 heal_gave_up: false,
+                 lease_last_read: :ok,
+                 lease_last_read_error: nil,
+                 lease_last_read_at: now_iso()
+             }}
+
+          {:error, reason} ->
+            Logger.warning(
+              "[LeaderElection:#{state.service}] lease heal attempt #{attempts}/" <>
+                "#{@heal_max_attempts}: deleted the undecodable record at #{seq} but the " <>
+                "fresh write failed: #{inspect(reason)}"
+            )
+
+            {:noreply, %{state | heal_attempts: attempts}}
+        end
+
+      {:error, reason} ->
+        Logger.warning(
+          "[LeaderElection:#{state.service}] lease heal attempt #{attempts}/" <>
+            "#{@heal_max_attempts}: could not delete the undecodable record at " <>
+            "#{seq}: #{inspect(reason)}"
+        )
+
+        {:noreply, %{state | heal_attempts: attempts}}
+    end
+  end
+
+  # A KV delete is a publish the store records as a tombstone, so it needs the same
+  # fence a write does. Returns the tombstone's sequence.
+  defp lease_delete(state, expected_seq) do
+    headers = [
+      {"KV-Operation", "DEL"},
+      {"Nats-Expected-Last-Subject-Sequence", Integer.to_string(expected_seq)}
+    ]
+
+    case Gnat.request(state.conn, lease_subject(state), "",
+           headers: headers,
+           receive_timeout: 5_000
+         ) do
+      {:ok, body} -> parse_lease_ack(body)
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    e -> {:error, e}
+  catch
+    :exit, r -> {:error, r}
   end
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -817,19 +951,34 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       state
       | lease_holder: lease["holder"],
         lease_last_read_at: now_iso(),
-        lease_last_read_error: nil
+        lease_last_read_error: nil,
+        lease_last_read: :ok
     }
   end
 
   defp note_read(state, {:error, :no_lease}) do
     # The bucket answered and holds no record for this service: a real read, and
     # the store is honest about it. Not an error.
-    %{state | lease_holder: nil, lease_last_read_at: now_iso(), lease_last_read_error: nil}
+    %{
+      state
+      | lease_holder: nil,
+        lease_last_read_at: now_iso(),
+        lease_last_read_error: nil,
+        lease_last_read: :ok
+    }
   end
 
   defp note_read(state, {:error, reason}) do
-    %{state | lease_last_read_at: now_iso(), lease_last_read_error: reason_text(reason)}
+    %{
+      state
+      | lease_last_read_at: now_iso(),
+        lease_last_read_error: reason_text(reason),
+        lease_last_read: {:error, normalize_reason(reason)}
+    }
   end
+
+  defp normalize_reason({:corrupt_lease, _seq}), do: :corrupt_lease
+  defp normalize_reason(reason), do: reason
 
   defp note_write(state, {:ok, _seq}) do
     # A successful renewal ends any wedge, and re-arms the alarm for the next one.
@@ -858,6 +1007,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   end
 
   defp reason_text(:corrupt_lease), do: "corrupt_lease"
+  defp reason_text({:corrupt_lease, _seq}), do: "corrupt_lease"
   defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp reason_text(reason), do: inspect(reason)
 
@@ -1004,7 +1154,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       {:ok, %{data: data, seq: seq}} ->
         case Jason.decode(data) do
           {:ok, lease} -> {:ok, lease, seq}
-          _ -> {:error, :corrupt_lease}
+          # The sequence is the fence the heal needs: deleting WITHOUT it could
+          # remove a valid record written a millisecond ago.
+          _ -> {:error, {:corrupt_lease, seq}}
         end
 
       {:error, :no_lease} ->
@@ -1049,24 +1201,25 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
            headers: headers,
            receive_timeout: 5_000
          ) do
-      {:ok, body} ->
-        # This gnat version's request/4 returns the full message map; older
-        # shapes return the raw body string. Normalize.
-        raw = if is_map(body), do: Map.get(body, :body, body), else: body
-
-        case Jason.decode(raw) do
-          {:ok, %{"error" => err}} -> {:error, {:cas_rejected, err}}
-          {:ok, %{"seq" => seq}} -> {:ok, seq}
-          _ -> {:error, {:unexpected_lease_ack, raw}}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+      {:ok, body} -> parse_lease_ack(body)
+      {:error, reason} -> {:error, reason}
     end
   rescue
     e -> {:error, e}
   catch
     :exit, r -> {:error, r}
+  end
+
+  # This gnat version's request/4 returns the full message map; older shapes return
+  # the raw body string. Normalize both into {:ok, seq} | {:error, {:cas_rejected, err}}.
+  defp parse_lease_ack(body) do
+    raw = if is_map(body), do: Map.get(body, :body, body), else: body
+
+    case Jason.decode(raw) do
+      {:ok, %{"error" => err}} -> {:error, {:cas_rejected, err}}
+      {:ok, %{"seq" => seq}} -> {:ok, seq}
+      _ -> {:error, {:unexpected_lease_ack, raw}}
+    end
   end
 
   # Connection fetch: a test hook (pid or module answering :get_connection)

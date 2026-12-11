@@ -84,21 +84,25 @@ defmodule BotArmyLibraryRuntime.LeaderElectionLeaseHealthTest do
       {gnat, conn_server}
     end
 
-    defp start_kv_election(conn_server, service, node_name, role \\ :primary) do
-      {:ok, pid} =
-        LeaderElection.start_link(
-          service: service,
-          name: :"#{service}_#{node_name}",
-          node_name: node_name,
-          default_role: role,
-          on_role_change: {__MODULE__, :noop_callback, []},
-          connection_server: conn_server,
-          lease_ttl_ms: 300,
-          lease_probe_ms: 100,
-          acquire_jitter_max_ms: 25,
-          heartbeat_timeout_ms: 150,
-          check_interval_ms: 100
-        )
+    # `heal: false` in the corruption case below: this test is about what the door
+    # REPORTS for an unreadable record, not about the repair (which has its own test,
+    # `leader_election_heal_test.exs`). With healing on, the corrupt window is one tick.
+    defp start_kv_election(conn_server, service, node_name, role \\ :primary, opts \\ []) do
+      base = [
+        service: service,
+        name: :"#{service}_#{node_name}",
+        node_name: node_name,
+        default_role: role,
+        on_role_change: {__MODULE__, :noop_callback, []},
+        connection_server: conn_server,
+        lease_ttl_ms: 300,
+        lease_probe_ms: 100,
+        acquire_jitter_max_ms: 25,
+        heartbeat_timeout_ms: 150,
+        check_interval_ms: 100
+      ]
+
+      {:ok, pid} = LeaderElection.start_link(base ++ opts)
 
       on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
       pid
@@ -142,7 +146,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionLeaseHealthTest do
 
     test "an unreadable record is reported, and does not demote a serving primary", %{port: port} do
       {gnat, conn} = start_shared_conn(port)
-      pid = start_kv_election(conn, "kv_health_corrupt", "nodeA")
+      pid = start_kv_election(conn, "kv_health_corrupt", "nodeA", :primary, heal: false)
 
       Process.sleep(400)
       assert %{is_leader: true, lease_health: :ok} = status(pid)

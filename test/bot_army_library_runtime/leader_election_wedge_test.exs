@@ -88,6 +88,10 @@ defmodule BotArmyLibraryRuntime.LeaderElectionWedgeTest do
         on_role_change: {__MODULE__, :noop_callback, []},
         connection_server: conn_server,
         publish: publish,
+        # The alarm must fire whether or not a remedy exists: here the record stays
+        # broken on purpose, which is the "cannot heal" case (read-only store,
+        # denied DEL, operator freeze).
+        heal: false,
         lease_ttl_ms: 3_000,
         # Renew every 100ms: three rejections arrive in ~300ms instead of 33s.
         lease_probe_ms: 100,
