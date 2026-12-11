@@ -715,7 +715,17 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
         # permanent loop.
         {:noreply, %{state | lease_revision: nil}}
 
-      _ ->
+      {:error, reason} ->
+        # Say it. The silent branch here is what made 2026-12-10's outage opaque:
+        # the record had been overwritten with a single space, every re-read failed
+        # to decode it, and the log showed only "lease renew failed: wrong last
+        # sequence" — so the one fact that explained it (the record is unreadable,
+        # not held by a rival) never appeared.
+        Logger.warning(
+          "[LeaderElection:#{state.service}] lease re-read failed: #{inspect(reason)} — " <>
+            "holding revision #{inspect(state.lease_revision)} with no way to heal it"
+        )
+
         {:noreply, state}
     end
   end
