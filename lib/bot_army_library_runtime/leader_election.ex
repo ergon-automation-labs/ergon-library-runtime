@@ -179,6 +179,15 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       mode: nil,
       conn: nil,
       lease_revision: nil,
+      # What the last lease operation actually observed. A health door may only
+      # report what it measured — and until 2026-12-10 nothing measured this, so a
+      # record that could not be decoded looked healthy for fourteen minutes while
+      # every renewal was rejected. See `lease_health/1`.
+      lease_holder: nil,
+      lease_last_read_at: nil,
+      lease_last_read_error: nil,
+      lease_last_ok_at: nil,
+      renew_failures: 0,
       last_heartbeat_ms: System.monotonic_time(:millisecond),
       last_heartbeat_node: nil,
       stale_checks: 0,
@@ -216,6 +225,8 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
 
   @impl true
   def handle_call(:get_status, _from, state) do
+    health = lease_health(state)
+
     {:reply,
      %{
        role: role_atom(state.is_leader == true),
@@ -224,7 +235,17 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
        last_heartbeat_ms: state.last_heartbeat_ms,
        mode: state.mode,
        lease_revision: state.lease_revision,
-       lease_ttl_ms: state.lease_ttl_ms
+       lease_ttl_ms: state.lease_ttl_ms,
+       lease_health: health.verdict,
+       lease_health_reason: health.reason,
+       lease: %{
+         holder: state.lease_holder,
+         revision: state.lease_revision,
+         last_read_at: state.lease_last_read_at,
+         last_read_error: state.lease_last_read_error,
+         last_ok_at: state.lease_last_ok_at,
+         renew_failures: state.renew_failures
+       }
      }, state}
   end
 
@@ -531,7 +552,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   defp parse_ts(_), do: nil
 
   defp handle_lease_tick(%{is_leader: true} = state) do
-    case lease_write(state, state.lease_revision) do
+    {result, state} = write_lease(state, state.lease_revision)
+
+    case result do
       {:ok, seq} ->
         {:noreply, %{state | lease_revision: seq}}
 
@@ -560,36 +583,19 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
     end
   end
 
-  @doc """
-  The revision a rejected CAS names, or `nil` when the error says nothing about one.
-
-  JetStream answers `wrong last sequence: 2409950`; that number is the store's own
-  current sequence for the subject. It is logged, never adopted on sight — adopting a
-  rejection's sequence would let a losing candidate write on the next tick (see the
-  "two primaries race" test).
-  """
-  def rejected_sequence({:cas_rejected, %{"description" => description}})
-      when is_binary(description) do
-    case Regex.run(~r/wrong last sequence:?\s*(\d+)/, description) do
-      [_, seq] -> String.to_integer(seq)
-      _ -> nil
-    end
-  end
-
-  def rejected_sequence({:cas_rejected, description}) when is_binary(description),
-    do: rejected_sequence({:cas_rejected, %{"description" => description}})
-
-  def rejected_sequence(_), do: nil
-
   defp handle_lease_tick(state) do
-    case lease_read(state) do
+    {read, state} = read_lease(state)
+
+    case read do
       {:ok, lease, seq} ->
         now_wall = System.system_time(:millisecond)
 
         case lease_decision(state, lease, now_wall) do
           :renew ->
             # The lease says we hold it (e.g. our revision was lost on reconnect)
-            case lease_write(state, seq) do
+            {write, state} = write_lease(state, seq)
+
+            case write do
               {:ok, new_seq} -> {:noreply, promote(state, new_seq)}
               {:error, _} -> {:noreply, demote(state)}
             end
@@ -622,6 +628,27 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
     end
   end
 
+  @doc """
+  The revision a rejected CAS names, or `nil` when the error says nothing about one.
+
+  JetStream answers `wrong last sequence: 2409950`; that number is the store's own
+  current sequence for the subject. It is logged, never adopted on sight — adopting a
+  rejection's sequence would let a losing candidate write on the next tick (see the
+  "two primaries race" test).
+  """
+  def rejected_sequence({:cas_rejected, %{"description" => description}})
+      when is_binary(description) do
+    case Regex.run(~r/wrong last sequence:?\s*(\d+)/, description) do
+      [_, seq] -> String.to_integer(seq)
+      _ -> nil
+    end
+  end
+
+  def rejected_sequence({:cas_rejected, description}) when is_binary(description),
+    do: rejected_sequence({:cas_rejected, %{"description" => description}})
+
+  def rejected_sequence(_), do: nil
+
   # Primary bias: primaries attempt acquisition immediately; standbys jitter
   # their attempt so racing candidates don't hammer the CAS at the same
   # instant (the CAS still guarantees exactly one winner either way).
@@ -642,7 +669,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   end
 
   defp do_acquire(state, expected_seq) do
-    case lease_write(state, expected_seq) do
+    {result, state} = write_lease(state, expected_seq)
+
+    case result do
       {:ok, new_seq} ->
         {:noreply, promote(state, new_seq)}
 
@@ -672,7 +701,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       "[LeaderElection:#{state.service}] #{state.node_name} lost lease (holder changed)"
     )
 
-    apply_role(%{state | lease_revision: nil})
+    # The stewardship the counter described has ended: whoever holds the lease now
+    # answers for it.
+    apply_role(%{state | lease_revision: nil, renew_failures: 0})
   end
 
   # Renew failed: re-read the lease and demote only if a fresh foreign lease
@@ -687,7 +718,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   # they were primary. Adopt whatever the store actually holds, in every branch
   # that reaches a record: the next tick can then write.
   defp confirm_or_keep(state) do
-    case lease_read(state) do
+    {read, state} = read_lease(state)
+
+    case read do
       {:ok, lease, seq} ->
         now_wall_ms = System.system_time(:millisecond)
         ours? = lease["holder"] == state.node_name
@@ -727,6 +760,107 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
         )
 
         {:noreply, state}
+    end
+  end
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Lease observability
+  # ───────────────────────────────────────────────────────────────────────────
+
+  # Every lease read and write records what it saw. The wrappers exist so a call
+  # site cannot read the lease without leaving a trace: a record that cannot be
+  # decoded must show up in health, not be retried in silence (2026-12-10).
+  defp read_lease(state) do
+    result = lease_read(state)
+    {result, note_read(state, result)}
+  end
+
+  defp write_lease(state, expected_seq) do
+    result = lease_write(state, expected_seq)
+    {result, note_write(state, result)}
+  end
+
+  defp note_read(state, {:ok, lease, _seq}) do
+    %{
+      state
+      | lease_holder: lease["holder"],
+        lease_last_read_at: now_iso(),
+        lease_last_read_error: nil
+    }
+  end
+
+  defp note_read(state, {:error, :no_lease}) do
+    # The bucket answered and holds no record for this service: a real read, and
+    # the store is honest about it. Not an error.
+    %{state | lease_holder: nil, lease_last_read_at: now_iso(), lease_last_read_error: nil}
+  end
+
+  defp note_read(state, {:error, reason}) do
+    %{state | lease_last_read_at: now_iso(), lease_last_read_error: reason_text(reason)}
+  end
+
+  defp note_write(state, {:ok, _seq}) do
+    # A write we won names us in the record: that is the holder, measured.
+    %{
+      state
+      | renew_failures: 0,
+        lease_last_ok_at: now_iso(),
+        lease_last_read_error: nil,
+        lease_holder: state.node_name
+    }
+  end
+
+  defp note_write(state, {:error, _reason}) do
+    # Only stewardship counts. A standby that lost an acquisition race is not
+    # failing to renew anything, and a counter that never clears would report a
+    # permanent `degraded` for a single lost race — the health door would then be
+    # wrong in the other direction.
+    if state.lease_revision do
+      %{state | renew_failures: state.renew_failures + 1}
+    else
+      state
+    end
+  end
+
+  defp reason_text(:corrupt_lease), do: "corrupt_lease"
+  defp reason_text(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp reason_text(reason), do: inspect(reason)
+
+  defp now_iso, do: DateTime.utc_now() |> DateTime.to_iso8601()
+
+  @doc """
+  What the lease machinery actually measured, as `%{verdict: v, reason: r}`.
+
+  `:not_applicable` in heartbeat mode (there is no KV lease to read), `:degraded`
+  when the last read failed or a renewal is failing, `:ok` otherwise. `reason`
+  names the field that decided the verdict, because a health check may only report
+  what it measured — and must say which measurement.
+
+  A degraded lease is not automatically a lost role: a primary that cannot read its
+  own lease is still serving today's reads, and demoting on an unreadable record is
+  the bug this reports rather than repeats.
+
+  `lease.last_read_at` stays `nil` on a primary that has never had to read: it renews
+  by writing, and the holder it reports is the one its own successful CAS named. A
+  standby reads every tick and reports the holder it saw.
+  """
+  def lease_health(%{mode: mode}) when mode != :kv do
+    %{verdict: :not_applicable, reason: "mode: #{inspect(mode)}"}
+  end
+
+  def lease_health(state) do
+    cond do
+      state.lease_last_read_error != nil ->
+        %{
+          verdict: :degraded,
+          reason: "lease_last_read_error: #{state.lease_last_read_error}"
+        }
+
+      state.renew_failures > 0 ->
+        %{verdict: :degraded, reason: "renew_failures: #{state.renew_failures}"}
+
+      true ->
+        %{verdict: :ok, reason: "renew_failures: 0"}
     end
   end
 

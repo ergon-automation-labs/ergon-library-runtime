@@ -86,6 +86,7 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
       assert LeaderElection.leader?("test_standby") == false
     end
 
+    @tag :integration
     test "self-promotes to leader after the heartbeat timeout elapses", %{agent: agent} do
       start_election("test_standby_promote", [default_role: :standby], agent)
       assert LeaderElection.leader?("test_standby_promote") == false

@@ -81,6 +81,8 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
       repo: Keyword.get(opts, :repo),
       process_names: Keyword.get(opts, :process_names, []),
       version: Keyword.get(opts, :version, "unknown"),
+      # The leader-election service whose lease this bot should report on, or nil.
+      lease_service: Keyword.get(opts, :lease_service),
       health_subject: health_subject,
       subjects_subject: subjects_subject,
       subjects: [],
@@ -249,10 +251,40 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
     db_ok = check_db(state.repo) == :ok or is_nil(state.repo)
     procs_ok = check_processes(state.process_names) == :ok
 
-    cond do
-      nats_ok and db_ok and procs_ok -> :healthy
-      nats_ok and (db_ok or procs_ok) -> :degraded
-      true -> :unhealthy
+    base =
+      cond do
+        nats_ok and db_ok and procs_ok -> :healthy
+        nats_ok and (db_ok or procs_ok) -> :degraded
+        true -> :unhealthy
+      end
+
+    case {base, lease_status(state)} do
+      {:healthy, {:degraded, _reason}} -> :degraded
+      {status, _} -> status
+    end
+  end
+
+  # The leader lease is a measurement the bot's own health cannot otherwise see: on
+  # 2026-12-10 gtd answered `healthy` for fourteen minutes while every lease renewal was
+  # rejected and it served none of its 54 subjects. `LeaderElection.lease_health/1` now
+  # reports the read, and this makes the health door repeat it. `:skip` when the bot has
+  # no lease (`lease_service` unset), `:not_applicable` in heartbeat mode.
+  @doc """
+  The leader-lease measurement a bot's health door repeats: `:skip` when the bot has no
+  lease configured, `{:degraded, reason}` when the election says its last lease read or
+  renewal failed, `:ok` otherwise. `reason` names the measured field.
+
+  Public because other surfaces (a scorecard, an SRE page) must report the same fact
+  rather than form their own opinion of it.
+  """
+  def lease_status(%{lease_service: nil}), do: :skip
+
+  def lease_status(%{lease_service: service}) do
+    status = BotArmyLibraryRuntime.LeaderElection.get_status(service)
+
+    case Map.get(status, :lease_health, :not_applicable) do
+      :degraded -> {:degraded, Map.get(status, :lease_health_reason, "lease degraded")}
+      _ -> :ok
     end
   end
 
@@ -302,6 +334,8 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
   end
 
   defp build_health_response(state) do
+    lease = lease_status(state)
+
     health = %{
       status: compute_overall_status(state),
       bot: state.bot_name,
@@ -310,12 +344,29 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
       checks: %{
         nats: check_nats(),
         database: check_db(state.repo),
-        processes: check_processes(state.process_names)
+        processes: check_processes(state.process_names),
+        lease: lease_check(lease)
       }
     }
 
+    health =
+      case lease do
+        {:degraded, reason} ->
+          # Name the measurement, not just the verdict: a caller that needs to know
+          # *what* is wrong with a `degraded` bot reads this field.
+          Map.put(health, :degraded_by, "lease.lease_last_read_error")
+          |> Map.put(:degraded_reason, reason)
+
+        _ ->
+          health
+      end
+
     Jason.encode!(health)
   end
+
+  defp lease_check({:degraded, reason}), do: %{verdict: :degraded, reason: reason}
+  defp lease_check(:ok), do: %{verdict: :ok}
+  defp lease_check(:skip), do: :skip
 
   defp build_subjects_response(state) do
     response = %{
