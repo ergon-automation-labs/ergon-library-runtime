@@ -97,6 +97,12 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   # idempotent casts and removes the race entirely.
   @reannounce_ms [2_000, 10_000]
 
+  # A wedge is three consecutive CAS rejections behind the SAME store sequence
+  # (~33s at the 11s renewal cadence). Measured 2026-12-10: gtd logged
+  # `wrong last sequence: 2409950` every 11s for fourteen minutes, served nothing,
+  # and told nobody. One identical rejection is noise; three is a stuck node.
+  @wedge_threshold 3
+
   # Force override auto-expiry (same philosophy as the army kill switch:
   # a lost "clear" must never strand a bad decision forever)
   @force_ttl_ms 15 * 60_000
@@ -188,6 +194,15 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       lease_last_read_error: nil,
       lease_last_ok_at: nil,
       renew_failures: 0,
+      # Wedge tracking: the sequence we are stuck behind, how many consecutive
+      # rejections named it, and whether we have already paged for it.
+      wedge_seq: nil,
+      wedge_rejections: 0,
+      wedge_since: nil,
+      wedge_paged_seq: nil,
+      # Test seam, like `connection_server`: where a page is published. Defaults to
+      # the army bus; a test hands over a function that uses its own connection.
+      publish: Keyword.get(opts, :publish, &Publisher.publish/2),
       last_heartbeat_ms: System.monotonic_time(:millisecond),
       last_heartbeat_node: nil,
       stale_checks: 0,
@@ -244,7 +259,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
          last_read_at: state.lease_last_read_at,
          last_read_error: state.lease_last_read_error,
          last_ok_at: state.lease_last_ok_at,
-         renew_failures: state.renew_failures
+         renew_failures: state.renew_failures,
+         wedged_sequence: state.wedge_seq,
+         wedge_rejections: state.wedge_rejections
        }
      }, state}
   end
@@ -592,6 +609,7 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
                 "#{store_seq} (local revision #{inspect(state.lease_revision)})"
             )
 
+            state = note_rejection(state, store_seq)
             confirm_or_keep(state)
         end
     end
@@ -814,6 +832,9 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
   end
 
   defp note_write(state, {:ok, _seq}) do
+    # A successful renewal ends any wedge, and re-arms the alarm for the next one.
+    state = clear_wedge(state)
+
     # A write we won names us in the record: that is the holder, measured.
     %{
       state
@@ -876,6 +897,106 @@ defmodule BotArmyLibraryRuntime.LeaderElection do
       true ->
         %{verdict: :ok, reason: "renew_failures: 0"}
     end
+  end
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Wedge detection
+  # ───────────────────────────────────────────────────────────────────────────
+
+  # Three identical rejections in a row is the clearest "this node is stuck" signal
+  # the fleet produces, and until 2026-12-10 it produced no page: gtd retried a
+  # revision it could never CAS against for fourteen minutes and the wedge was found
+  # because a human asked why it was quiet.
+  #
+  # One page per wedge, not per rejection: `wedge_paged_seq` remembers the sequence
+  # already escalated, and a successful renewal clears the wedge and re-arms, so a
+  # *second* wedge pages again.
+  defp note_rejection(state, store_seq) do
+    state =
+      if state.wedge_seq == store_seq do
+        %{state | wedge_rejections: state.wedge_rejections + 1}
+      else
+        %{
+          state
+          | wedge_seq: store_seq,
+            wedge_rejections: 1,
+            wedge_since: now_iso(),
+            wedge_paged_seq: nil
+        }
+      end
+
+    if state.wedge_rejections >= @wedge_threshold and state.wedge_paged_seq != store_seq do
+      page_wedge(%{state | wedge_paged_seq: store_seq})
+    else
+      state
+    end
+  end
+
+  defp page_wedge(state) do
+    payload = %{
+      "service" => state.service,
+      "node" => state.node_name,
+      "stuck_sequence" => state.wedge_seq,
+      "local_revision" => state.lease_revision,
+      "rejections" => state.wedge_rejections,
+      "wedge_since" => state.wedge_since,
+      "last_ok_at" => state.lease_last_ok_at,
+      "ts" => now_iso()
+    }
+
+    Logger.error(
+      "[LeaderElection:#{state.service}] lease WEDGED behind store sequence " <>
+        "#{state.wedge_seq} for #{state.wedge_rejections} renewals " <>
+        "(local revision #{inspect(state.lease_revision)}, last success #{state.lease_last_ok_at})"
+    )
+
+    state.publish.("bot.#{state.service}.leader.wedged", payload)
+    state.publish.("notification.route.request", wedge_notification(payload))
+
+    state
+  end
+
+  # The four facts I had to reconstruct by hand at 23:10 on 2026-12-10: which
+  # service, the sequence it is stuck behind, the revision it believes it holds, and
+  # when it last succeeded — so "it is quiet" arrives with a diagnosis attached.
+  defp wedge_notification(payload) do
+    %{
+      "event_id" => Base.encode16(:crypto.strong_rand_bytes(8), case: :lower),
+      "triggered_by" => "leader_election",
+      "source" => "leader_election",
+      "timestamp" => payload["ts"],
+      "category" => "infrastructure",
+      "urgency" => "high",
+      # The four facts machine-readable as well as readable: a pager that had to parse
+      # the sentence below would be the second place this diagnosis is computed.
+      "service" => payload["service"],
+      "node" => payload["node"],
+      "stuck_sequence" => payload["stuck_sequence"],
+      "local_revision" => payload["local_revision"],
+      "last_ok_at" => payload["last_ok_at"],
+      "rejections" => payload["rejections"],
+      "title" =>
+        "#{payload["service"]} lease wedged behind sequence #{payload["stuck_sequence"]}",
+      "text" =>
+        "#{payload["service"]} on #{payload["node"]} cannot renew its leader lease: " <>
+          "#{payload["rejections"]} renewals rejected behind store sequence " <>
+          "#{payload["stuck_sequence"]}, local revision " <>
+          "#{inspect(payload["local_revision"])}, last successful renewal " <>
+          "#{payload["last_ok_at"] || "never"}.",
+      "body" =>
+        "Stuck sequence: #{payload["stuck_sequence"]}; local revision: " <>
+          "#{inspect(payload["local_revision"])}; last success: #{payload["last_ok_at"] || "never"}"
+    }
+  end
+
+  defp clear_wedge(state) do
+    %{
+      state
+      | wedge_seq: nil,
+        wedge_rejections: 0,
+        wedge_since: nil,
+        wedge_paged_seq: nil
+    }
   end
 
   defp lease_read(state) do
