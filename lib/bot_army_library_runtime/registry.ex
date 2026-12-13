@@ -629,17 +629,24 @@ defmodule BotArmyLibraryRuntime.Registry do
         category = Map.get(payload, "category", nil)
         heartbeat_at = Map.get(payload, "heartbeat_at", System.system_time(:millisecond))
 
-        {:noreply,
-         upsert_bot_entry(
-           state,
-           bot_name,
-           subjects,
-           version,
-           deployment_status,
-           category,
-           heartbeat_at
-         )
-         |> maybe_mark_remote(bot_name)}
+        state =
+          if local_entry?(state, bot_name) do
+            # Presence refreshes liveness; it does not rewrite identity.
+            renew_local_entry(state, bot_name, heartbeat_at)
+          else
+            upsert_bot_entry(
+              state,
+              bot_name,
+              subjects,
+              version,
+              deployment_status,
+              category,
+              heartbeat_at
+            )
+            |> maybe_mark_remote(bot_name)
+          end
+
+        {:noreply, state}
 
       {:ok, _} ->
         {:noreply, state}
@@ -1277,6 +1284,26 @@ defmodule BotArmyLibraryRuntime.Registry do
     case Map.get(state.bots, bot_name) do
       nil -> state
       entry -> %{state | bots: Map.put(state.bots, bot_name, Map.put(entry, :local?, false))}
+    end
+  end
+
+  # A bot registered on this node is the authority on its own identity, and a
+  # presence broadcast is not authenticated: anyone who can publish one can
+  # rewrite a bot's version, subjects and category. That rewrite then becomes
+  # permanent, because the owning node's rebroadcast loop announces whatever
+  # its entry currently holds — so one wrong claim outlives the process that
+  # made it.
+  #
+  # Measured live 2026-12-13: github's 0.2.26 registration had been overwritten
+  # by a 0.2.23 claim from an earlier deploy. Both beams contained only 0.2.26
+  # (proved from the deployed LitT chunk) and both registries answered 0.2.23
+  # for ~8h, while the heartbeat kept the record looking fresh. Publishing the
+  # correct claim by hand flipped every subsequent announce back to 0.2.26
+  # within one cadence — which is the loop this guard closes.
+  defp local_entry?(state, bot_name) do
+    case Map.get(state.bots, bot_name) do
+      %{local?: true} -> true
+      _ -> false
     end
   end
 

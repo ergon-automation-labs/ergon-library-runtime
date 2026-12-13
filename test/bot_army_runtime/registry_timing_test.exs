@@ -113,6 +113,83 @@ defmodule BotArmyLibraryRuntime.RegistryTimingTest do
     assert Registry.presence_announce_due?(1_000, 6_000, 5_000)
   end
 
+  test "a presence claim cannot rewrite a locally-registered bot's version" do
+    subjects = [%{subject: "claimed.task.create", type: :request_reply}]
+    BotArmyLibraryRuntime.Registry.register("claimed_bot", subjects, "0.2.26")
+
+    # Live 2026-12-13: github's 0.2.26 registration was overwritten by a 0.2.23
+    # claim left over from an earlier release. Both deployed beams contained
+    # only 0.2.26, and the owning node then re-announced the overwritten value,
+    # so the fleet's answer stayed wrong for ~8h. The owner is the authority.
+    stale_claim = %{
+      topic: "bot_army.registry.presence",
+      body:
+        Jason.encode!(%{
+          "bot_name" => "claimed_bot",
+          "version" => "0.2.23",
+          "subjects" => [%{"subject" => "claimed.task.create", "type" => "request_reply"}],
+          "heartbeat_at" => System.system_time(:millisecond)
+        })
+    }
+
+    send(Process.whereis(BotArmyLibraryRuntime.Registry), {:msg, stale_claim})
+
+    assert {:ok, bots} = BotArmyLibraryRuntime.Registry.list_bots()
+    bot = Enum.find(bots, &(&1["name"] == "claimed_bot"))
+
+    assert bot["version"] == "0.2.26",
+           "a presence broadcast may not out-vote the node that registered the bot"
+  end
+
+  test "a presence claim still refreshes liveness for a local entry" do
+    subjects = [%{subject: "lively.task.create", type: :request_reply}]
+    BotArmyLibraryRuntime.Registry.register("lively_bot", subjects, "1.0.0")
+
+    # No further presence arrives after this one; the local entry must survive
+    # the sweep on the strength of the heartbeat it carried.
+    Process.sleep(@tiny_threshold)
+
+    send(
+      Process.whereis(BotArmyLibraryRuntime.Registry),
+      {:msg,
+       %{
+         topic: "bot_army.registry.presence",
+         body:
+           Jason.encode!(%{
+             "bot_name" => "lively_bot",
+             "version" => "1.0.0",
+             "subjects" => [%{"subject" => "lively.task.create", "type" => "request_reply"}],
+             "heartbeat_at" => System.system_time(:millisecond)
+           })
+       }}
+    )
+
+    Process.sleep(700)
+
+    assert {:ok, bots} = BotArmyLibraryRuntime.Registry.list_bots()
+    assert Enum.find(bots, &(&1["name"] == "lively_bot"))
+  end
+
+  test "remote entries still learn the version a presence announce carries" do
+    send(
+      Process.whereis(BotArmyLibraryRuntime.Registry),
+      {:msg,
+       %{
+         topic: "bot_army.registry.presence",
+         body:
+           Jason.encode!(%{
+             "bot_name" => "learning_bot",
+             "version" => "3.1.4",
+             "subjects" => [%{"subject" => "learn.task.create", "type" => "request_reply"}],
+             "heartbeat_at" => System.system_time(:millisecond)
+           })
+       }}
+    )
+
+    assert {:ok, bots} = BotArmyLibraryRuntime.Registry.list_bots()
+    assert %{"version" => "3.1.4"} = Enum.find(bots, &(&1["name"] == "learning_bot"))
+  end
+
   defp shrink_registry_timing(_context) do
     Application.put_env(:bot_army_library_runtime, :registry_stale_threshold_ms, @tiny_threshold)
     Application.put_env(:bot_army_library_runtime, :registry_heartbeat_interval_ms, 100)
