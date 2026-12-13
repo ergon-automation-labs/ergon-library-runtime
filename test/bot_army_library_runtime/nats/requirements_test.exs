@@ -18,7 +18,7 @@ defmodule BotArmyLibraryRuntime.NATS.RequirementsTest do
     end
 
     test "a blank value is a missing value, not a value" do
-      for blank <- [nil, "", [], %{}] do
+      for blank <- [nil, "", "   ", "\n\t", [], %{}] do
         assert Requirements.missing(%{"scope" => "dreams", "prompt" => blank}, [
                  "scope",
                  "prompt"

@@ -23,9 +23,12 @@ defmodule BotArmyLibraryRuntime.NATS.Requirements do
 
   ## Blank is missing
 
-  Absent, `nil`, `""`, `[]`, and `%{}` all leave a door unable to answer, so all of them are
-  reported as missing rather than handed to a changeset to fail somewhere less specific. A
-  caller who sends `{"prompt": ""}` asked a question it did not finish asking.
+  Absent, `nil`, `""`, whitespace, `[]`, and `%{}` all leave a door unable to answer, so all of
+  them are reported as missing rather than handed to a changeset to fail somewhere less
+  specific. A caller who sends `{"prompt": ""}` asked a question it did not finish asking, and
+  `{"prompt": "   "}` measured 2026-12-13 on spots 0.3.8 as a door that passed it through and
+  answered `invalid_image_request / "prompt can't be blank"` instead — the same gap, named in a
+  less useful place.
 
   ## A subject with no table is not a subject with no requirements
 
@@ -86,7 +89,7 @@ defmodule BotArmyLibraryRuntime.NATS.Requirements do
   end
 
   defp blank?(nil), do: true
-  defp blank?(""), do: true
+  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
   defp blank?([]), do: true
   defp blank?(map) when is_map(map), do: map_size(map) == 0
   defp blank?(_present), do: false
