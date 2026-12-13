@@ -69,6 +69,11 @@ defmodule BotArmyLibraryRuntime.Tracing do
     headers = headers || []
     extract_trace_context(headers)
 
+    # Who sent this. Set on every message, so a reply — and especially a refusal — can name the
+    # caller. Costs one header read; a message with no source headers records nil rather than
+    # leaving the previous message's sender in place.
+    BotArmyLibraryRuntime.Correlation.remember(headers)
+
     BotArmyLibraryRuntime.Correlation.extract_from_headers(headers)
     |> case do
       nil -> BotArmyLibraryRuntime.Correlation.put(BotArmyLibraryRuntime.Correlation.generate())

@@ -83,6 +83,35 @@ defmodule BotArmyLibraryRuntime.NATS.Reply do
   Automatically includes correlation_id if one is set in Logger.metadata.
   """
   def error(message, code \\ nil) when is_binary(message) do
+    error_map(message, code) |> Jason.encode!()
+  end
+
+  @doc """
+  The standard refusal for a request that left out fields its door needs.
+
+  One code (`missing_fields`), one sentence shape, one machine-readable list, and the origin of
+  the sender — the same on every bot, so a caller can fix its request without reading a
+  different bot's source:
+
+  ```json
+  {"ok": false, "code": "missing_fields",
+   "error": "spots.image.request needs scope, prompt; missing: prompt",
+   "missing": ["prompt"], "origin": {"bot": "terrain", "node": "terrain@air"}}
+  ```
+
+  `missing` is the half a caller retries on: it never has to parse prose.
+  """
+  def missing_fields(subject, required, missing) do
+    message =
+      "#{subject} needs #{Enum.join(required, ", ")}; missing: #{Enum.join(missing, ", ")}"
+
+    message
+    |> error_map(:missing_fields)
+    |> Map.put("missing", missing)
+    |> Jason.encode!()
+  end
+
+  defp error_map(message, code) do
     response = %{
       "ok" => false,
       "error" => message,
@@ -103,7 +132,20 @@ defmodule BotArmyLibraryRuntime.NATS.Reply do
         correlation_id -> Map.put(response, "correlation_id", correlation_id)
       end
 
-    Jason.encode!(response)
+    # Who asked. Present on every refusal, so a caller can tell its own bad request from another
+    # caller's, and a fleet-wide read of failures can name a sender. `null` means the request
+    # carried no `x-source-bot`/`x-source-node` — an unnamed caller, never a guess.
+    Map.put(response, "origin", origin())
+  end
+
+  defp origin do
+    source = BotArmyLibraryRuntime.Correlation.source()
+
+    if BotArmyLibraryRuntime.Correlation.source_declared?(source) do
+      %{"bot" => source.bot, "node" => source.node}
+    else
+      %{"bot" => nil, "node" => nil}
+    end
   end
 
   @doc """

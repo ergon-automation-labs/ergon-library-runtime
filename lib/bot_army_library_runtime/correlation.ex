@@ -103,6 +103,33 @@ defmodule BotArmyLibraryRuntime.Correlation do
     _kind, _reason -> []
   end
 
+  @doc """
+  Remember the sender of the message this process is handling, so any reply it builds can say
+  who asked — and so a refusal names the caller instead of only the field.
+
+  Set on **every** message, including one with no headers: `%{bot: nil, node: nil}` overwrites
+  the previous sender rather than letting a long-lived consumer process attribute the last
+  message's origin to the next one. A consumer that forgets to call this shows no origin at
+  all, which is honest, and is why the tracing wrapper calls it for every bot.
+  """
+  @spec remember(term()) :: %{bot: String.t() | nil, node: String.t() | nil}
+  def remember(headers) do
+    source = source_from_headers(headers)
+    Logger.metadata(source_bot: source.bot, source_node: source.node)
+    source
+  end
+
+  @doc "The sender of the message this process is handling, as far as it declared one."
+  @spec source() :: %{bot: String.t() | nil, node: String.t() | nil}
+  def source do
+    metadata = Logger.metadata()
+    %{bot: Keyword.get(metadata, :source_bot), node: Keyword.get(metadata, :source_node)}
+  end
+
+  @doc "Whether anything was declared: a message with no source headers has no origin."
+  @spec source_declared?(%{bot: term(), node: term()}) :: boolean()
+  def source_declared?(%{bot: bot, node: node}), do: not is_nil(bot) or not is_nil(node)
+
   @doc "The sender named in a message's headers: `%{bot:, node:}`, with nil for what is absent."
   @spec source_from_headers(term()) :: %{bot: String.t() | nil, node: String.t() | nil}
   def source_from_headers(headers) do
