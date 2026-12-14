@@ -853,10 +853,19 @@ defmodule BotArmyLibraryRuntime.Registry do
         base
       end
 
-    if Map.get(subject, :conversation_support) do
-      Map.put(base, "conversation_support", subject.conversation_support)
-    else
-      base
+    base =
+      if Map.get(subject, :conversation_support) do
+        Map.put(base, "conversation_support", subject.conversation_support)
+      else
+        base
+      end
+
+    # Present only when the bot declared it: an absent key means "this bot does not
+    # advertise", while `[]` means "this door needs nothing", and the two are not the
+    # same answer for a caller deciding whether to ask.
+    case Map.get(subject, :required) do
+      nil -> base
+      fields -> Map.put(base, "required", fields)
     end
   end
 
@@ -1098,6 +1107,12 @@ defmodule BotArmyLibraryRuntime.Registry do
             provider
           end
 
+        provider =
+          case Map.get(subject, :required) do
+            nil -> provider
+            fields -> Map.put(provider, "required", fields)
+          end
+
         Map.update(subject_acc, subject.subject, [provider], &[provider | &1])
       end)
     end)
@@ -1160,9 +1175,21 @@ defmodule BotArmyLibraryRuntime.Registry do
         sch -> Map.put(base, :schema, sch)
       end
 
-    case Map.get(subject, :conversation_support) || Map.get(subject, "conversation_support") do
+    base =
+      case Map.get(subject, :conversation_support) || Map.get(subject, "conversation_support") do
+        nil -> base
+        cs -> Map.put(base, :conversation_support, cs)
+      end
+
+    # The fields a door refuses without. A bot puts them on the subject record it
+    # registers; before this line they were dropped at the storage boundary, so the
+    # `required:` contract a caller was told to read was never on the wire — the
+    # adoption in `@requires` looked unproven because the registry had no key for it.
+    case Map.get(subject, :required) || Map.get(subject, "required") do
       nil -> base
-      cs -> Map.put(base, :conversation_support, cs)
+      [] -> Map.put(base, :required, [])
+      fields when is_list(fields) -> Map.put(base, :required, fields)
+      _other -> base
     end
   end
 
