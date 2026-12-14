@@ -376,7 +376,23 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   defp connection_alive?(name) when is_atom(name), do: Process.whereis(name) != nil
   defp connection_alive?(_other), do: false
 
+  @doc """
+  Ask for `{:nats, status}` messages on every connect and disconnect.
+
+  Idempotent on purpose. The registry is `keys: :duplicate`, so `register/3`
+  ADDS an entry: a process that re-registers once per reconnect ends up listed N
+  times, and one `broadcast_status/1` then delivers the same message N times.
+  Measured on air 2026-12-14: `gtd` held **43,035** `:nats_status` entries across
+  7 pids after a morning of reconnects. Each delivered `:disconnected` scheduled
+  another `:reconnect`, each `:reconnect` re-ran the whole subscribe path and
+  registered again — a mailbox of 53,000 pending `:reconnect` messages, 115 MB of
+  log, and every GTD door silent for twelve hours behind a running beam and a
+  green health light.
+
+  A caller may therefore call this on every connect without growing the fan-out.
+  """
   def subscribe_to_status do
+    unsubscribe_from_status()
     Registry.register(@registry, :nats_status, [])
   end
 
@@ -783,10 +799,22 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
       :error
   end
 
+  @doc false
+  # Lets a test drive a real status transition without a broker. It calls the
+  # same `broadcast_status/1` a connect uses, so the test proves the fan-out
+  # rather than a copy of it.
+  def broadcast_for_test(status), do: broadcast_status(status)
+
   defp broadcast_status(status) do
-    Registry.dispatch(@registry, :nats_status, fn entries ->
-      for {pid, _} <- entries, do: send(pid, {:nats, status})
-    end)
+    # One message per PROCESS, not per registration. `dispatch/3` would hand the
+    # entry list over and one pid could appear N times (see subscribe_to_status/0);
+    # deduping here means a stale pile of entries cannot multiply a broadcast
+    # even before the next release's `subscribe_to_status/0` prunes it.
+    @registry
+    |> Registry.lookup(:nats_status)
+    |> Enum.map(fn {pid, _value} -> pid end)
+    |> Enum.uniq()
+    |> Enum.each(fn pid -> send(pid, {:nats, status}) end)
 
     :telemetry.execute(
       [:nats, :connection, :status],
