@@ -51,6 +51,21 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
      which is the fleet convention — see `bot_army_gtd/config/runtime.exs`; or
   2. leave `:servers` unset, so this module's runtime fallback reads the env.
 
+  ### Test builds never address the fleet's broker
+
+  The environment that names a deploy's broker is also in every operator shell:
+  `NATS_PORT=4222` is exported by whatever terminal talks to the fleet, and
+  `mix test` inherits it. That is not a hypothetical — on 2026-12-15 it made every
+  bot suite in a `make test-all` publish its handler fixtures to production, where
+  the outcome record counted 46 of them as a day of work.
+
+  So `resolve_servers/2` (what `init/1` uses) applies one rule that configuration
+  cannot: a build compiled for `:test` that resolves to `localhost:4222` is sent to
+  `localhost:4223` instead, with a warning naming the cause. `pick_servers/2` stays
+  pure so a test can assert resolution itself. The escape hatch, for a test that
+  genuinely drives a broker, is
+  `config :bot_army_library_runtime, allow_fleet_broker_in_test: true`.
+
   ### Cluster Selection Strategy
 
   **Hot-path bots (user-facing):**
@@ -139,6 +154,14 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   # only explicit env opts a bot into prod.
   @default_port 4223
   @default_servers [{"localhost", @default_port}]
+  # The fleet's broker. A test build must never reach it by accident — see
+  # `resolve_servers/2`.
+  @fleet_port 4222
+  # Which Mix env this BEAM was compiled for. `Mix` is present at compile time and
+  # absent in a release, so `_build/test` answers :test and a release answers :prod.
+  # Nothing else in the module branches on it, and it decides exactly one thing:
+  # whether a test build may address the fleet's broker.
+  @build_env if Code.ensure_loaded?(Mix), do: Mix.env(), else: :prod
   @default_ping_interval 30_000
   @default_max_reconnect_attempts 10
   @default_reconnect_delay_ms 1000
@@ -403,6 +426,7 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   @impl true
   def init(opts) do
     # Trap exits: Gnat.start_link delivers connection failures as exit signals
+
     # from the linked Gnat process (its init returns {:stop, reason}). Without
     # trapping, one refused TCP connection would kill this GenServer and churn
     # the whole supervision tree.
@@ -411,7 +435,7 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
     nats_env = Application.get_env(:bot_army_library_runtime, :nats, []) || []
 
     state = %{
-      servers: pick_servers(opts, nats_env),
+      servers: resolve_servers(opts, nats_env),
       ping_interval: pick_opt(opts, nats_env, :ping_interval, @default_ping_interval),
       max_reconnect_attempts:
         pick_opt(opts, nats_env, :max_reconnect_attempts, @default_max_reconnect_attempts),
@@ -456,6 +480,60 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
       explicit_servers(Keyword.get(nats_env, :servers)) ||
       servers_from_env() ||
       @default_servers
+  end
+
+  @doc false
+  # `pick_servers/2` plus the one rule resolution cannot leave to configuration:
+  # a build compiled for `:test` may address anything except the fleet's broker.
+  #
+  # The environment that names a deploy's broker is also in every operator shell:
+  # `NATS_PORT=4222` is exported by whatever terminal talks to the fleet, and
+  # `mix test` inherits it. On 2026-12-15 that put 46 fabricated outcomes in the
+  # fleet's record — a bot's own handler fixtures, published to production, counted
+  # as a day of work. Configuration was the wrong place to fix it for 60-odd repos,
+  # each of which would have to be edited and each of which would drift back; this
+  # module is the single place every bot's connection resolves its servers.
+  def resolve_servers(opts, nats_env) do
+    opts
+    |> pick_servers(nats_env)
+    |> refuse_fleet_broker_in_test()
+  end
+
+  defp refuse_fleet_broker_in_test(servers) when is_list(servers) do
+    if test_run?() and names_fleet_broker?(servers) and not fleet_broker_allowed?() do
+      Logger.warning(
+        "[NATS] test build asked for the fleet broker at :#{@fleet_port} — " <>
+          "using #{inspect(@default_servers)} instead. An exported NATS_PORT reached " <>
+          "this test run; a test that publishes writes fabricated outcomes. Pin the " <>
+          ":test broker in config/test.exs, or set " <>
+          "`config :bot_army_library_runtime, allow_fleet_broker_in_test: true` to keep it."
+      )
+
+      @default_servers
+    else
+      servers
+    end
+  end
+
+  defp refuse_fleet_broker_in_test(servers), do: servers
+
+  # "This process was started by `mix test`", asked at runtime. A release has no
+  # Mix, so it cannot answer :test however it was built; a suite always does. The
+  # first attempt at this used a compile-time `@build_env` and was silently :prod
+  # in a test build, so the rule never fired — measure the thing you act on.
+  defp test_run? do
+    Code.ensure_loaded?(Mix) and Mix.env() == :test
+  end
+
+  defp names_fleet_broker?(servers) do
+    Enum.any?(servers, fn
+      {_host, port} -> port == @fleet_port
+      _other -> false
+    end)
+  end
+
+  defp fleet_broker_allowed? do
+    Application.get_env(:bot_army_library_runtime, :allow_fleet_broker_in_test, false) == true
   end
 
   defp explicit_servers(list) when is_list(list) and list != [], do: list

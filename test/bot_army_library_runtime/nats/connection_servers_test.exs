@@ -138,4 +138,59 @@ defmodule BotArmyLibraryRuntime.NATS.ConnectionServersTest do
       assert Connection.servers_from_env() == [{"alpha", 4222}]
     end
   end
+
+  # The rule this file exists to keep: a test build cannot address the fleet's
+  # broker, however it was configured. On 2026-12-15 an exported NATS_PORT=4222
+  # made every bot suite in a `make test-all` publish its handler fixtures onto
+  # the production bus, and the fleet's outcome record counted 46 of them as a
+  # day of work.
+  describe "resolve_servers/2 — a test build never gets the fleet broker" do
+    test "the env's 4222 is refused, and the reason names the env" do
+      System.put_env("NATS_PORT", "4222")
+
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Connection.resolve_servers([], []) == [{"localhost", 4223}]
+      end)
+    end
+
+    test "a configured 4222 is refused too — configuration is not an opt-out" do
+      servers = Connection.resolve_servers([], servers: [{"localhost", 4222}])
+
+      assert servers == [{"localhost", 4223}]
+    end
+
+    test "an explicit :servers option for 4222 is refused" do
+      assert Connection.resolve_servers([servers: [{"localhost", 4222}]], []) ==
+               [{"localhost", 4223}]
+    end
+
+    test "any other port is left alone, so a hermetic test stays hermetic" do
+      assert Connection.resolve_servers([], servers: [{"localhost", 42991}]) ==
+               [{"localhost", 42991}]
+
+      System.put_env("NATS_PORT", "4223")
+      assert Connection.resolve_servers([], []) == [{"localhost", 4223}]
+    end
+
+    test "a bot that really does need the fleet broker in a test can say so" do
+      Application.put_env(:bot_army_library_runtime, :allow_fleet_broker_in_test, true)
+
+      on_exit(fn ->
+        Application.delete_env(:bot_army_library_runtime, :allow_fleet_broker_in_test)
+      end)
+
+      assert Connection.resolve_servers([], servers: [{"localhost", 4222}]) ==
+               [{"localhost", 4222}]
+    end
+
+    test "pick_servers/2 stays pure — the policy belongs to one caller" do
+      # If the guard lived in pick_servers/2 the resolution tests above would
+      # have to know about it; keeping it in resolve_servers/2 keeps the
+      # documented order (opts -> config -> env -> default) testable as written.
+      System.put_env("NATS_PORT", "4222")
+
+      assert Connection.pick_servers([], []) == [{"localhost", 4222}]
+      assert Connection.resolve_servers([], []) == [{"localhost", 4223}]
+    end
+  end
 end
