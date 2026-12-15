@@ -141,6 +141,8 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
 
   use GenServer
 
+  alias BotArmyLibraryRuntime.NATS.BrokerGuard
+
   require Logger
 
   @name __MODULE__
@@ -154,14 +156,6 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   # only explicit env opts a bot into prod.
   @default_port 4223
   @default_servers [{"localhost", @default_port}]
-  # The fleet's broker. A test build must never reach it by accident — see
-  # `resolve_servers/2`.
-  @fleet_port 4222
-  # Which Mix env this BEAM was compiled for. `Mix` is present at compile time and
-  # absent in a release, so `_build/test` answers :test and a release answers :prod.
-  # Nothing else in the module branches on it, and it decides exactly one thing:
-  # whether a test build may address the fleet's broker.
-  @build_env if Code.ensure_loaded?(Mix), do: Mix.env(), else: :prod
   @default_ping_interval 30_000
   @default_max_reconnect_attempts 10
   @default_reconnect_delay_ms 1000
@@ -499,41 +493,11 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
     |> refuse_fleet_broker_in_test()
   end
 
-  defp refuse_fleet_broker_in_test(servers) when is_list(servers) do
-    if test_run?() and names_fleet_broker?(servers) and not fleet_broker_allowed?() do
-      Logger.warning(
-        "[NATS] test build asked for the fleet broker at :#{@fleet_port} — " <>
-          "using #{inspect(@default_servers)} instead. An exported NATS_PORT reached " <>
-          "this test run; a test that publishes writes fabricated outcomes. Pin the " <>
-          ":test broker in config/test.exs, or set " <>
-          "`config :bot_army_library_runtime, allow_fleet_broker_in_test: true` to keep it."
-      )
-
-      @default_servers
-    else
-      servers
-    end
-  end
-
-  defp refuse_fleet_broker_in_test(servers), do: servers
-
-  # "This process was started by `mix test`", asked at runtime. A release has no
-  # Mix, so it cannot answer :test however it was built; a suite always does. The
-  # first attempt at this used a compile-time `@build_env` and was silently :prod
-  # in a test build, so the rule never fired — measure the thing you act on.
-  defp test_run? do
-    Code.ensure_loaded?(Mix) and Mix.env() == :test
-  end
-
-  defp names_fleet_broker?(servers) do
-    Enum.any?(servers, fn
-      {_host, port} -> port == @fleet_port
-      _other -> false
-    end)
-  end
-
-  defp fleet_broker_allowed? do
-    Application.get_env(:bot_army_library_runtime, :allow_fleet_broker_in_test, false) == true
+  # The rule itself lives in BrokerGuard, because this is not the only place the
+  # fleet opens a link: RemoteCluster does too, and two copies of an invariant is
+  # two chances to disagree about it.
+  defp refuse_fleet_broker_in_test(servers) do
+    BrokerGuard.refuse(servers, "test build asked for the fleet broker")
   end
 
   defp explicit_servers(list) when is_list(list) and list != [], do: list
