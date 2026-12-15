@@ -128,6 +128,7 @@ defmodule BotArmyLibraryRuntime.NATS.Publisher do
 
   defp do_publish(conn, subject, payload, _opts, _timeout) do
     try do
+      payload = inject_origin(payload)
       json_payload = Jason.encode!(payload)
 
       headers =
@@ -255,6 +256,7 @@ defmodule BotArmyLibraryRuntime.NATS.Publisher do
 
   defp do_request(conn, subject, payload, timeout_ms) do
     try do
+      payload = inject_origin(payload)
       json_payload = Jason.encode!(payload)
 
       headers =
@@ -404,6 +406,14 @@ defmodule BotArmyLibraryRuntime.NATS.Publisher do
     reply
     |> extract_reply_body()
     |> Jason.decode()
+  end
+
+  defp inject_origin(payload) do
+    headers = BotArmyLibraryRuntime.Correlation.source_headers()
+    bot = Enum.find_value(headers, fn {k, v} -> if k == "x-source-bot", do: v end)
+    node = Enum.find_value(headers, fn {k, v} -> if k == "x-source-node", do: v end)
+
+    Map.put(payload, "origin", %{"bot" => bot, "node" => node})
   end
 
   # Gnat.request/4 returns a map/struct with a "body" field.
