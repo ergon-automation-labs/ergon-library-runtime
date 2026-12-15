@@ -193,9 +193,12 @@ defmodule BotArmyLibraryRuntime.LeaderElectionTest do
   describe "on_role_change" do
     test "fires only on actual transitions, not on every unrelated 20ms tick", %{agent: agent} do
       start_election("test_callback", [default_role: :standby], agent)
-      Process.sleep(200)
 
-      assert LeaderElection.leader?("test_callback") == true
+      # Poll to the promotion rather than sleeping a fixed 200ms and asking once.
+      # The election promotes on a heartbeat deadline, so a loaded machine made this
+      # fail one run in eight with `left: false` — the same defect the force_ttl test
+      # below was already rewritten to avoid.
+      assert eventually(fn -> LeaderElection.leader?("test_callback") == true end)
       # several ticks elapse at a 20ms interval; only the startup announcement
       # and the single real promotion should have fired the callback.
       assert Agent.get(agent, & &1) == [:primary, :standby]
