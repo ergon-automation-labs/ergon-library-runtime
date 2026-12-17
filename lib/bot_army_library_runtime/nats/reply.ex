@@ -3,12 +3,19 @@ defmodule BotArmyLibraryRuntime.NATS.Reply do
   Standardized response format for NATS request/reply handlers.
 
   All request/reply handlers should return responses using these helpers
-  to ensure consistent format across the fleet:
+  to ensure consistent format across the fleet, and send them through
+  `Connection.reply/3`, which refuses a frame the broker would reject:
 
   ```
-  {:ok, Gnat.pub(conn, reply_to, Reply.ok(data))}
-  {:ok, Gnat.pub(conn, reply_to, Reply.error("invalid input", :validation_error))}
+  Connection.reply(conn, reply_to, Reply.ok(data))
+  Connection.reply(conn, reply_to, Reply.error("invalid input", :validation_error))
   ```
+
+  A reply over the transport's budget cannot be sent at all: the broker closes
+  the whole connection on it (`-ERR 'Maximum Payload Violation'`), which kills
+  every other caller on that link. `Connection.reply/3` sends `too_large/3`
+  instead, so the requester learns what it asked for and how much it may have.
+  Paginate the door; do not let a door promise a reply bigger than a frame.
 
   Response format:
   ```json
@@ -263,6 +270,25 @@ defmodule BotArmyLibraryRuntime.NATS.Reply do
   defp describe_needs(needs) when is_binary(needs), do: needs
   defp describe_needs(needs) when is_list(needs), do: Enum.join(needs, ", ")
   defp describe_needs(needs), do: inspect(needs)
+
+  @doc """
+  The answer a door gives when the reply it built does not fit in a frame.
+
+  Nothing was sent: the frame was refused. The caller gets the size it asked
+  for, the budget it may have, and the next move — narrow the request or page
+  it — in one machine-readable code (`payload_too_large`) so it never has to
+  parse prose. Measured 2026-12-17: a multi-megabyte reply to a whole-corpus
+  read had the broker close bot_army_gtd's connection every 30 minutes.
+  """
+  def too_large(size, budget, subject) do
+    error_map(
+      "the answer to #{subject} is a #{size} byte frame, over the #{budget} byte budget; " <>
+        "it was refused instead of closing the connection. Page the door, or ask for less.",
+      :payload_too_large
+    )
+    |> Map.put("data", %{"bytes" => size, "budget" => budget, "subject" => subject})
+    |> Jason.encode!()
+  end
 
   @doc """
   Build a success response with conversation metadata.

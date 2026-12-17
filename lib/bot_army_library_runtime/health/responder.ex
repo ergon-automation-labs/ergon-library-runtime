@@ -27,6 +27,8 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
   its sid behind and every later promote/demote cycle would stack another dead one.
   """
 
+  alias BotArmyLibraryRuntime.NATS.Connection
+
   use GenServer
 
   require Logger
@@ -208,7 +210,9 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
             Jason.encode!(%{"ok" => false, "error" => "unknown_subject"})
         end
 
-      Gnat.pub(state.connection, reply_to, payload)
+      # A door answers through `Connection.reply/3`, which refuses a frame the
+      # broker would reject instead of letting it close the shared link.
+      Connection.reply(state.connection, reply_to, payload)
     end
 
     # A shut door answers nothing, even if a stale sid still delivers here.

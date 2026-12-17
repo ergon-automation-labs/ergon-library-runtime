@@ -604,7 +604,7 @@ defmodule BotArmyLibraryRuntime.Registry do
       end
 
     if state.connection && Process.alive?(state.connection) do
-      case Gnat.pub(state.connection, reply_to, response) do
+      case Connection.reply(state.connection, reply_to, response) do
         :ok ->
           :ok
 

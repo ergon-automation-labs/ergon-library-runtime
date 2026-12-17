@@ -142,6 +142,7 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
   use GenServer
 
   alias BotArmyLibraryRuntime.NATS.BrokerGuard
+  alias BotArmyLibraryRuntime.NATS.Reply
 
   require Logger
 
@@ -248,6 +249,55 @@ defmodule BotArmyLibraryRuntime.NATS.Connection do
     error -> {:error, error}
   catch
     :exit, reason -> {:error, {:exit, reason}}
+  end
+
+  @doc """
+  Answers a request that asked on `reply_to`.
+
+  A reply larger than the transport allows cannot be sent: the broker closes the
+  connection on it (`-ERR 'Maximum Payload Violation'`), and every request in
+  flight on that link dies with it. So the oversized frame is refused here and
+  the caller is told why, in a frame that fits:
+
+      {:error, {:payload_too_large, size, budget}}
+
+  and a `payload_too_large` reply (`Reply.too_large/3`) carrying `bytes`,
+  `budget` and `subject`, so the requester can page its read or narrow it.
+
+  The door that built the oversized reply learns the same thing from the return
+  value; the log line names the subject and the size. Paginating the door is the
+  fix; this is what keeps one door's defect from being the fleet's outage.
+
+  Measured 2026-12-17: a whole-corpus read answered over `Reply`/`Gnat.pub`, past
+  `publish/4`'s guard, and closed bot_army_gtd's connection every 30 minutes.
+  """
+  def reply(conn, reply_to, body, opts \\ []) do
+    case publish(conn, reply_to, body, opts) do
+      :ok ->
+        :ok
+
+      {:error, {:payload_too_large, size, budget}} = refused ->
+        Logger.error(
+          "[NATS] refused a #{size} byte reply on #{reply_to}: the frame would close the " <>
+            "connection. Answered with payload_too_large instead."
+        )
+
+        # Best effort: the caller is waiting, and an unanswered request costs it a
+        # timeout. This frame is a few hundred bytes, so it fits the same budget the
+        # oversized one was measured against (same opts, so the same limit).
+        _ =
+          publish(
+            conn,
+            reply_to,
+            Reply.too_large(size, budget, reply_to),
+            opts
+          )
+
+        refused
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   @doc """

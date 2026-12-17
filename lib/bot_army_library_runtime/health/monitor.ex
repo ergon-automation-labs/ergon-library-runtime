@@ -21,6 +21,8 @@ defmodule BotArmyLibraryRuntime.Health.Monitor do
   fleet-wide). Alert subjects are classified as alerts and never tracked.
   """
 
+  alias BotArmyLibraryRuntime.NATS.Connection
+
   use GenServer
 
   require Logger
@@ -147,7 +149,7 @@ defmodule BotArmyLibraryRuntime.Health.Monitor do
     }
 
     payload = Jason.encode!(response)
-    Gnat.pub(state.connection, reply_to, payload)
+    Connection.reply(state.connection, reply_to, payload)
     {:noreply, state}
   end
 
