@@ -21,6 +21,23 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   ## Event Publishing
 
   Every state transition publishes an `events.conversation.*` event.
+
+  ## A dead link is a returned error, never an exit
+
+  The manager caches the Gnat pid, so it outlives the process it publishes on.
+  `Gnat.pub/4` on a dead pid raises `:exit {:noproc, _}`, and `rescue` does not
+  catch exits — the first version of this module wrapped publishing in a
+  `rescue`, so the exit escaped `handle_call/3` and killed the manager, which in
+  turn killed whoever was blocked in `start_conversation/6`. Measured on
+  2026-12-17: `BotArmyGtd.IntentEvaluator` died 15 times in one day, every idle
+  intent, at 05:39, 06:39, 08:10, 10:33, 11:48, 12:18 and between.
+
+  Publishing now goes through `Connection.publish/4` and subscriptions through
+  `Connection.subscribe/1` — the two doors that ask whether the link is alive
+  and catch the exit for you. The cached pid is monitored, so its death clears
+  the slot instead of leaving a stale one to be written to. `start_conversation/6`
+  catches the exit too: a manager that is restarting is a `{:error, _}` for its
+  caller, not a reason for that caller to die.
   """
 
   use GenServer
@@ -30,6 +47,12 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   alias BotArmyLibraryRuntime.Tracing
   alias BotArmyLibraryRuntime.Correlation
   alias BotArmyLibraryRuntime.NATS.Connection
+
+  # Declared once, so the Connection can re-subscribe them onto every new Gnat
+  # process. A raw `Gnat.sub` sid belongs to the link it was made on and dies
+  # with it, leaving this manager listening to nothing while it still looks
+  # healthy — the failure mode `Connection.subscribe/1` exists to prevent.
+  @subjects ["conv.response.>", "conv.followup.>"]
 
   # ───────────────────────────────────────────────────────────────────────────
   # Public API
@@ -53,8 +76,7 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
     timeout_ms = Keyword.get(opts, :timeout_ms, 30_000)
     max_turns = Keyword.get(opts, :max_turns, 5)
 
-    GenServer.call(
-      __MODULE__,
+    call(
       {:start_conversation, from_bot, to_bot, message_type, body, timeout_ms, max_turns, opts},
       timeout_ms + 1000
     )
@@ -89,14 +111,14 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   Get conversation state by ID.
   """
   def get_conversation(conversation_id) do
-    GenServer.call(__MODULE__, {:get_conversation, conversation_id}, 5000)
+    call({:get_conversation, conversation_id}, 5000)
   end
 
   @doc """
   List active conversations, optionally filtered by status.
   """
   def list_active(filter \\ nil) do
-    GenServer.call(__MODULE__, {:list_active, filter}, 5000)
+    call({:list_active, filter}, 5000)
   end
 
   @doc """
@@ -131,7 +153,6 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
     state = %{
       ets: ets,
       conn: nil,
-      subscriptions: [],
       conn_monitor: nil
     }
 
@@ -145,18 +166,36 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   def handle_info(:setup_nats, state) do
     case get_nats_connection() do
       {:ok, conn} ->
-        {:ok, resp_sub} = Gnat.sub(conn, self(), "conv.response.>")
-        {:ok, foll_sub} = Gnat.sub(conn, self(), "conv.followup.>")
+        # Registration survives the link; the subscription does not. This is what
+        # keeps `conv.response.>` alive across a Gnat restart.
+        :ok = Connection.subscribe(@subjects)
+        ref = Process.monitor(conn)
 
-        Logger.info("[ConvManager] Subscribed to conv.response.> and conv.followup.>")
+        Logger.info("[ConvManager] Subscribed to #{Enum.join(@subjects, ", ")}")
 
-        {:noreply, %{state | conn: conn, subscriptions: [resp_sub, foll_sub]}}
+        {:noreply, %{state | conn: conn, conn_monitor: ref}}
 
       {:error, reason} ->
         Logger.warning("[ConvManager] NATS unavailable, retrying: #{inspect(reason)}")
         Process.send_after(self(), :setup_nats, 1000)
         {:noreply, state}
     end
+  end
+
+  # The link we publish on went away. Clear the pid so the next publish cannot
+  # write into it, then look for the replacement.
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{conn_monitor: ref} = state) do
+    Logger.warning("[ConvManager] NATS connection died: #{inspect(reason)}")
+    Process.send_after(self(), :setup_nats, 100)
+    {:noreply, %{state | conn: nil, conn_monitor: nil}}
+  end
+
+  @impl true
+  def handle_info(:refresh_connection, state) do
+    if state.conn_monitor, do: Process.demonitor(state.conn_monitor, [:flush])
+    Process.send_after(self(), :setup_nats, 50)
+    {:noreply, %{state | conn: nil, conn_monitor: nil}}
   end
 
   @impl true
@@ -234,7 +273,12 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   @impl true
   def handle_info({:nats, :disconnected}, state) do
     Logger.warning("[ConvManager] NATS disconnected")
-    {:noreply, %{state | conn: nil, subscriptions: []}}
+
+    if state.conn_monitor do
+      Process.demonitor(state.conn_monitor, [:flush])
+    end
+
+    {:noreply, %{state | conn: nil, conn_monitor: nil}}
   end
 
   @impl true
@@ -716,21 +760,31 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   end
 
   defp publish_nats(conn, subject, envelope) do
-    try do
-      json = Jason.encode!(envelope)
+    json = Jason.encode!(envelope)
 
-      headers =
-        []
-        |> Tracing.inject_trace_context()
-        |> Correlation.inject_into_headers()
+    headers =
+      []
+      |> Tracing.inject_trace_context()
+      |> Correlation.inject_into_headers()
 
-      Gnat.pub(conn, subject, json, headers: headers)
-      :ok
-    rescue
-      e ->
-        Logger.error("[ConvManager] Failed to publish: #{inspect(e)}")
-        {:error, Exception.message(e)}
+    case Connection.publish(conn, subject, json, headers: headers) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        # A publish on a dead link returns here instead of exiting. Drop the pid
+        # so the next caller gets a fresh one; every publish that follows this
+        # one until the Connection re-links would otherwise fail the same way.
+        Logger.warning("[ConvManager] Could not publish #{subject}: #{inspect(reason)}")
+        send(self(), :refresh_connection)
+        {:error, reason}
     end
+  rescue
+    # A body that Jason cannot encode is ours, not the link's: report it and stay
+    # up. `Connection.publish/4` already catches the link's exits for us.
+    e ->
+      Logger.error("[ConvManager] Failed to publish: #{inspect(e)}")
+      {:error, e}
   end
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -818,15 +872,14 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
       "payload" => payload
     }
 
-    # Fire-and-forget event (best-effort)
+    # Fire-and-forget event (best-effort). Through `Connection.publish/4` so a
+    # dead link is a returned error here too, rather than an exit that would kill
+    # the event's own Task and log a crash nobody asked about.
     Task.start(fn ->
       case get_nats_connection() do
         {:ok, conn} ->
-          try do
-            Gnat.pub(conn, subject, Jason.encode!(envelope))
-          rescue
-            _ -> :ok
-          end
+          _ = Connection.publish(conn, subject, Jason.encode!(envelope))
+          :ok
 
         _ ->
           :ok
@@ -837,6 +890,28 @@ defmodule BotArmyLibraryRuntime.NATS.Conversation.Manager do
   # ───────────────────────────────────────────────────────────────────────────
   # Private — Connection
   # ───────────────────────────────────────────────────────────────────────────
+
+  # Every call into this GenServer goes through here, so no caller has to know that
+  # a manager mid-restart exits rather than answering. A caller is a bot's
+  # evaluator, scheduler or handler: losing a conversation is a missed question,
+  # but the exit takes the whole process with it.
+  defp call(request, timeout) do
+    GenServer.call(__MODULE__, request, timeout)
+  catch
+    :exit, {:noproc, _} ->
+      {:error, :conversation_manager_unavailable}
+
+    :exit, {:shutdown, _} ->
+      {:error, :conversation_manager_unavailable}
+
+    :exit, {:timeout, {GenServer, :call, _}} ->
+      Logger.warning("[ConvManager] #{inspect(elem(request, 0))} timed out after #{timeout}ms")
+      {:error, :conversation_manager_timeout}
+
+    :exit, reason ->
+      Logger.warning("[ConvManager] #{inspect(elem(request, 0))} failed: #{inspect(reason)}")
+      {:error, {:conversation_manager_unavailable, reason}}
+  end
 
   defp get_nats_connection do
     timeout_ms = Application.get_env(:bot_army_library_runtime, :nats_connection_timeout, 1000)
