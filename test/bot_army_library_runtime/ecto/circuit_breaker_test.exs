@@ -119,6 +119,85 @@ defmodule BotArmyLibraryRuntime.Ecto.CircuitBreakerTest do
     assert {:error, {:circuit_open, _}} = result
   end
 
+  describe "only a database failure counts against the database" do
+    # On 2026-12-17 five bot_army_gtd consumer crashes — every one of them a poisoned
+    # GenServer state, not a database — counted here as database failures, opened the
+    # circuit over a responsive Postgres, and produced an outage that never happened.
+    # These pin the taxonomy that let it happen.
+
+    test "an application exception opens nothing and comes back to the caller" do
+      for _ <- 1..5 do
+        assert {:error, %KeyError{key: :conn}} =
+                 CircuitBreaker.call(fn -> raise KeyError, key: :conn, term: %{} end)
+      end
+
+      state = CircuitBreaker.get_state()
+      assert state.state == :closed
+      assert state.failures == 0
+    end
+
+    test "a FunctionClauseError from our own code opens nothing" do
+      for _ <- 1..5 do
+        CircuitBreaker.call(fn -> raise FunctionClauseError, module: __MODULE__ end)
+      end
+
+      assert %{state: :closed, failures: 0} = CircuitBreaker.get_state()
+    end
+
+    test "a Postgrex error the server answered opens nothing" do
+      # A unique violation means the server replied, so the connection was fine.
+      for _ <- 1..5 do
+        CircuitBreaker.call(fn ->
+          raise %Postgrex.Error{postgres: %{code: :unique_violation, message: "duplicate key"}}
+        end)
+      end
+
+      assert %{state: :closed, failures: 0} = CircuitBreaker.get_state()
+    end
+
+    test "a connection-level failure still opens it" do
+      for _ <- 1..3 do
+        CircuitBreaker.call(fn ->
+          raise DBConnection.ConnectionError, "connection not available"
+        end)
+      end
+
+      assert %{state: :open, failures: 3} = CircuitBreaker.get_state()
+    end
+
+    test "an application exception neither advances nor clears the database count" do
+      # Two real failures, our bug, one more real failure: the bug must not stand in
+      # for a health signal in either direction, so the third failure is the threshold.
+      for _ <- 1..2 do
+        CircuitBreaker.call(fn -> raise Postgrex.Error, message: "connection refused" end)
+      end
+
+      CircuitBreaker.call(fn -> raise KeyError, key: :conn, term: %{} end)
+
+      CircuitBreaker.call(fn -> raise Postgrex.Error, message: "connection refused" end)
+
+      assert %{state: :open, failures: 3} = CircuitBreaker.get_state()
+    end
+
+    test "a half-open probe that raises our own bug leaves the circuit half-open" do
+      for _ <- 1..3 do
+        CircuitBreaker.call(fn -> raise Postgrex.Error, message: "connection refused" end)
+      end
+
+      Process.sleep(600)
+
+      assert {:error, %ArgumentError{}} =
+               CircuitBreaker.call(fn -> raise ArgumentError, "not about the database" end)
+
+      # It measured nothing about the database, so it must neither reopen nor close.
+      assert %{state: :half_open} = CircuitBreaker.get_state()
+
+      # The next probe that does answer closes it, so a bug cannot wedge the breaker open.
+      assert {:ok, :fine} = CircuitBreaker.call(fn -> :fine end)
+      assert %{state: :closed, failures: 0} = CircuitBreaker.get_state()
+    end
+  end
+
   test "probe times out instead of hanging forever" do
     Application.put_env(:bot_army_library_runtime, :db_circuit_breaker,
       enabled: true,

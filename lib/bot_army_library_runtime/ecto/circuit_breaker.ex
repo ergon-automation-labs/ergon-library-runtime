@@ -8,12 +8,20 @@ defmodule BotArmyLibraryRuntime.Ecto.CircuitBreaker do
   2. Automatically probe the database every 30 seconds
   3. Resume normal operation when the probe succeeds
 
+  Only failures that mean "the database is not there" count toward the threshold — a failed
+  wire (`Postgrex.Error` with no answer from the server), a pool that could not hand out a
+  connection (`DBConnection.ConnectionError`), a pool exit, and a probe that never returns.
+  A raise from your own code (a `KeyError`, a `FunctionClauseError`, an `Ecto.ConstraintError`,
+  a `Postgrex.Error` the server actually answered) is returned to you as `{:error, e}` and
+  counts for nothing: our bug must never open a circuit over a working database.
+
   States:
   - `:closed` — normal operation, queries pass through
   - `:open` — too many failures, queries are rejected immediately
   - `:half_open` — timeout expired, allowing a single probe query bounded by
-    `probe_timeout_ms`; a probe that doesn't finish in time counts as a
-    failure and reopens the circuit, same as a raised error would
+    `probe_timeout_ms`. A probe that doesn't finish in time counts as a failure and reopens
+    the circuit, and so does a probe that raises a database failure; a probe that raises our
+    own bug leaves it half-open, because it measured nothing about the database.
 
   ## Configuration
 
@@ -152,12 +160,11 @@ defmodule BotArmyLibraryRuntime.Ecto.CircuitBreaker do
     GenServer.cast(__MODULE__, :success)
     {:ok, result}
   rescue
-    e in Postgrex.Error ->
-      GenServer.cast(__MODULE__, {:failure, :database_error})
-      {:error, e}
-
     e ->
-      GenServer.cast(__MODULE__, {:failure, :unknown})
+      # Only a failure that means "the database is not there" may count against the
+      # database. Everything else is our own bug, and the caller gets it back as
+      # `{:error, e}` — uncounted, so it cannot open a circuit over a database that is up.
+      if database_failure?(e), do: GenServer.cast(__MODULE__, {:failure, :database_error})
       {:error, e}
   catch
     # A pool shutdown exits rather than raising. Without this it would be
@@ -167,6 +174,23 @@ defmodule BotArmyLibraryRuntime.Ecto.CircuitBreaker do
       GenServer.cast(__MODULE__, {:failure, :database_error})
       {:error, {:exit, reason}}
   end
+
+  # Which raised things mean the database is unavailable. This rule used to be `e ->
+  # {:failure, :unknown}`: every raise counted. On 2026-12-17 bot_army_gtd's consumer
+  # poisoned its own GenServer state, and the five crashes that followed each counted as a
+  # *database* failure — so the breaker opened a circuit over a responsive Postgres, answered
+  # `{:error, {:circuit_open, _}}` for 30 seconds, probed, found the database fine, closed, and
+  # the next five crashes reopened it. The outage the fleet was paged about was this line.
+  #
+  # A server that answered is a server that is up, so a `Postgrex.Error` carrying a `postgres`
+  # map (a code, a message from the server) is the query's fault, not the connection's: a
+  # unique-violation or an undefined column counts for nothing. What counts is a wire that
+  # failed (`Postgrex.Error` with no `postgres` answer), a pool that could not hand out a
+  # connection (`DBConnection.ConnectionError`), and an exit (a supervisor tearing the pool
+  # down under the caller).
+  defp database_failure?(%DBConnection.ConnectionError{}), do: true
+  defp database_failure?(%Postgrex.Error{postgres: nil}), do: true
+  defp database_failure?(_other), do: false
 
   # A half-open probe must not hang the caller (or the circuit) forever — that
   # would defeat the point of failing fast. Run it in its own process so a

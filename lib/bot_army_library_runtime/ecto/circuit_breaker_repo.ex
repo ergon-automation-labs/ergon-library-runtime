@@ -30,8 +30,12 @@ defmodule BotArmyLibraryRuntime.Ecto.CircuitBreakerRepo do
   - `{:ok, result}` — mutation succeeded
   - `{:error, changeset}` — validation failure
   - `{:error, {:circuit_open, retry_after_ms}}` — breaker is open, not attempted
-  - `{:error, :database_connection_failed}` — `Postgrex.Error`
-  - `{:error, :database_error}` — any other exception
+  - `{:error, :database_connection_failed}` — `Postgrex.Error`. Wider than its name: this
+    bucket also catches errors the *server answered* (a unique violation, an undefined column),
+    which are the query's fault and not the connection's. `CircuitBreaker` no longer counts
+    those toward opening the circuit, but this wrapper still reports both under this atom and
+    a caller cannot tell them apart
+  - `{:error, :database_error}` — any other exception, including our own bugs
   - `{:error, :circuit_breaker_unavailable}` — breaker process not reachable
 
   The read callbacks — `all/2` and `one/2` — are deliberately RAW to stay
