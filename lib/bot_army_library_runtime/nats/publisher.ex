@@ -22,6 +22,7 @@ defmodule BotArmyLibraryRuntime.NATS.Publisher do
 
   alias BotArmyLibraryRuntime.KillSwitch
   alias BotArmyLibraryRuntime.NATS.CircuitBreaker
+  alias BotArmyLibraryRuntime.NATS.Connection
   alias BotArmyLibraryRuntime.Tracing
   alias BotArmyLibraryRuntime.Correlation
 
@@ -135,13 +136,29 @@ defmodule BotArmyLibraryRuntime.NATS.Publisher do
         |> Tracing.inject_trace_context()
         |> Correlation.inject_into_headers()
 
-      Gnat.pub(conn, subject, json_payload, headers: headers)
+      # Through `Connection.publish/4`, not `Gnat.pub/4` directly: that door
+      # refuses a frame the broker would not accept and catches the exit of a
+      # link that died between the check and the write. Both failures are
+      # reported, neither takes the shared connection with it.
+      #
+      # Measured 2026-12-17: gtd published its 30-minute `bot.gtd.pulse` with the
+      # whole task corpus attached (~2 MB against a 1 MiB `max_payload`), the
+      # broker closed the connection with `Maximum Payload Violation`, and the
+      # write failed `:closed` inside Gnat 1.16 — which raised `MatchError` and
+      # killed the link. Every caller in flight on that link died with it.
+      case Connection.publish(conn, subject, json_payload, headers: headers) do
+        :ok ->
+          # Track subject metrics
+          BotArmyLibraryRuntime.SubjectMetrics.increment(subject)
 
-      # Track subject metrics
-      BotArmyLibraryRuntime.SubjectMetrics.increment(subject)
+          log_publish_success(subject, payload)
+          {:ok, subject}
 
-      log_publish_success(subject, payload)
-      {:ok, subject}
+        {:error, reason} ->
+          log_publish_failure(subject, reason)
+          BotArmyLibraryRuntime.SubjectMetrics.record_failure(subject)
+          {:error, reason}
+      end
     rescue
       e in Jason.EncodeError ->
         log_encode_error(subject, payload, e)
