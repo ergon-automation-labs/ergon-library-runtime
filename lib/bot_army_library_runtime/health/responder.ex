@@ -81,6 +81,8 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
       repo: Keyword.get(opts, :repo),
       process_names: Keyword.get(opts, :process_names, []),
       version: Keyword.get(opts, :version, "unknown"),
+      # A callback for deep health checks. Should return :ok, {:degraded, reason}, or :unhealthy.
+      health_check: Keyword.get(opts, :health_check),
       # The leader-election service whose lease this bot should report on, or nil.
       lease_service: Keyword.get(opts, :lease_service),
       health_subject: health_subject,
@@ -250,17 +252,38 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
     nats_ok = check_nats() == :ok
     db_ok = check_db(state.repo) == :ok or is_nil(state.repo)
     procs_ok = check_processes(state.process_names) == :ok
+    custom = check_custom_health(state)
 
-    base =
+    liveness =
       cond do
         nats_ok and db_ok and procs_ok -> :healthy
         nats_ok and (db_ok or procs_ok) -> :degraded
         true -> :unhealthy
       end
 
-    case {base, lease_status(state)} do
+    verdict =
+      cond do
+        custom == :unhealthy -> :unhealthy
+        custom == :ok -> liveness
+        liveness == :unhealthy -> :unhealthy
+        true -> :degraded
+      end
+
+    case {verdict, lease_status(state)} do
       {:healthy, {:degraded, _reason}} -> :degraded
       {status, _} -> status
+    end
+  end
+
+  defp check_custom_health(%{health_check: nil}), do: :ok
+
+  defp check_custom_health(state) do
+    try do
+      apply(state.health_check, :check, [])
+    rescue
+      e ->
+        Logger.error("[Health] Custom health check raised: #{inspect(e)}")
+        :unhealthy
     end
   end
 
@@ -345,7 +368,8 @@ defmodule BotArmyLibraryRuntime.Health.Responder do
         nats: check_nats(),
         database: check_db(state.repo),
         processes: check_processes(state.process_names),
-        lease: lease_check(lease)
+        lease: lease_check(lease),
+        custom: check_custom_health(state)
       }
     }
 
