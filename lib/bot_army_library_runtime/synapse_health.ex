@@ -11,6 +11,7 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
   """
 
   alias BotArmyLibraryRuntime.NATS.Publisher
+  alias BotArmyLibraryRuntime.Progress
   alias BotArmyLibraryRuntime.Tenant
 
   require Logger
@@ -53,8 +54,30 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
     * `:uptime_seconds` — default from `uptime_seconds/0`
     * `:last_event_age_ms` — default `0`
     * `:sequence`, `:dedupe_key`, `:schema_version`
+    * `:progress` — `payload.progress` map; defaults to `Progress.snapshot/0`, which is `nil`
+      (no key) until a worker has called `Progress.touch/2`
   """
   def publish(opts) when is_list(opts) do
+    envelope = build_envelope(opts)
+    source = envelope["source"]
+    source_node = envelope["source_node"]
+    triggered_by = envelope["triggered_by"]
+
+    _ = BotArmyLibraryRuntime.Heartbeat.record(envelope, repo: Keyword.get(opts, :repo))
+
+    envelope_json = Jason.encode!(envelope)
+
+    Logger.info(
+      "[SynapseHealth] Publishing envelope: source=#{source} source_node=#{source_node} triggered_by=#{triggered_by}"
+    )
+
+    Logger.debug("[SynapseHealth] Envelope JSON: #{String.slice(envelope_json, 0, 500)}")
+
+    Publisher.publish("system.health", envelope)
+  end
+
+  @doc false
+  def build_envelope(opts) when is_list(opts) do
     source = Keyword.get(opts, :source) || Keyword.fetch!(opts, :triggered_by)
     source_node = Keyword.get(opts, :source_node, Atom.to_string(node()))
     triggered_by = Keyword.get(opts, :triggered_by, source)
@@ -79,8 +102,9 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
       }
       |> maybe_put("dedupe_key", Keyword.get(opts, :dedupe_key))
       |> maybe_put("sequence", Keyword.get(opts, :sequence))
+      |> maybe_put("progress", Keyword.get_lazy(opts, :progress, &Progress.snapshot/0))
 
-    envelope = %{
+    %{
       "event_id" => Ecto.UUID.generate(),
       "event" => "system.health",
       "schema_version" => Keyword.get(opts, :schema_version, "1.0"),
@@ -91,18 +115,6 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
       "tenant_id" => tenant_id,
       "payload" => payload
     }
-
-    _ = BotArmyLibraryRuntime.Heartbeat.record(envelope, repo: Keyword.get(opts, :repo))
-
-    envelope_json = Jason.encode!(envelope)
-
-    Logger.info(
-      "[SynapseHealth] Publishing envelope: source=#{source} source_node=#{source_node} triggered_by=#{triggered_by}"
-    )
-
-    Logger.debug("[SynapseHealth] Envelope JSON: #{String.slice(envelope_json, 0, 500)}")
-
-    Publisher.publish("system.health", envelope)
   end
 
   defp maybe_put(map, _k, nil), do: map

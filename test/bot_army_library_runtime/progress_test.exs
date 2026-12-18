@@ -1,0 +1,80 @@
+defmodule BotArmyLibraryRuntime.ProgressTest do
+  use ExUnit.Case, async: false
+
+  alias BotArmyLibraryRuntime.{Progress, SynapseHealth}
+
+  setup do
+    Progress.clear()
+    on_exit(&Progress.clear/0)
+    :ok
+  end
+
+  defp envelope(extra \\ []) do
+    SynapseHealth.build_envelope([source: "bot_army_probe", service: "probe"] ++ extra)
+  end
+
+  test "a bot that has not touched reports no progress, so it stays LIVE rather than OK" do
+    assert Progress.snapshot() == nil
+    refute Map.has_key?(envelope()["payload"], "progress")
+  end
+
+  test "a touch is carried on system.health as an ISO8601 last_progress_at" do
+    at = ~U[2026-12-18 13:00:00Z]
+    assert :ok = Progress.touch(:poller, at: at, queue_depth: 4)
+
+    assert %{
+             "last_progress_at" => "2026-12-18T13:00:00Z",
+             "queue_depth" => 4,
+             "workers" => %{"poller" => %{"last_progress_at" => "2026-12-18T13:00:00Z"}}
+           } = envelope()["payload"]["progress"]
+  end
+
+  test "later pulses repeat the old time: a hung worker does not look alive" do
+    Progress.touch(:poller, at: ~U[2026-12-18 13:00:00Z])
+    first = envelope()["payload"]["progress"]["last_progress_at"]
+
+    Process.sleep(20)
+    second = envelope()["payload"]["progress"]["last_progress_at"]
+
+    assert first == second
+    assert second == "2026-12-18T13:00:00Z"
+  end
+
+  test "last_progress_at is the newest touch across workers, and each worker keeps its own" do
+    Progress.touch(:a, at: ~U[2026-12-18 12:00:00Z])
+    Progress.touch("b", at: ~U[2026-12-18 13:00:00Z], queue_depth: 2)
+
+    progress = Progress.snapshot()
+    assert progress["last_progress_at"] == "2026-12-18T13:00:00Z"
+    assert progress["workers"]["a"]["last_progress_at"] == "2026-12-18T12:00:00Z"
+    assert progress["queue_depth"] == 2
+    refute Map.has_key?(progress["workers"]["a"], "queue_depth")
+  end
+
+  test "a queue depth that is not a non-negative integer is dropped, not guessed" do
+    Progress.touch(:a, queue_depth: -1)
+    Progress.touch(:b, queue_depth: "many")
+    refute Map.has_key?(Progress.snapshot(), "queue_depth")
+  end
+
+  test "an explicit :progress option overrides the stored snapshot, and nil removes the key" do
+    Progress.touch(:poller)
+    forced = %{"last_progress_at" => "2026-01-01T00:00:00Z"}
+
+    assert envelope(progress: forced)["payload"]["progress"] == forced
+    refute Map.has_key?(envelope(progress: nil)["payload"], "progress")
+  end
+
+  test "touch never raises when the table is gone" do
+    sup = BotArmyLibraryRuntime.Supervisor
+    :ok = Supervisor.terminate_child(sup, Progress)
+
+    try do
+      assert :ok = Progress.touch(:poller)
+      assert Progress.snapshot() == nil
+      assert :ok = Progress.clear()
+    after
+      {:ok, _pid} = Supervisor.restart_child(sup, Progress)
+    end
+  end
+end

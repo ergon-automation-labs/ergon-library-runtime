@@ -53,6 +53,9 @@ defmodule BotArmyLibraryRuntime.Application do
         # Subject metrics tracking (counts subject calls across the ecosystem)
         {BotArmyLibraryRuntime.SubjectMetrics, []},
 
+        # Last-progress times workers report about themselves (ETS; read by SynapseHealth)
+        {BotArmyLibraryRuntime.Progress, []},
+
         # Defer rate limiter (ETS-based, prevents spamming LLM on repeated defers)
         {BotArmyLibraryRuntime.Intent.DeferRateLimiter, []},
 
