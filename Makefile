@@ -87,7 +87,6 @@ else
 include $(BOT_ARMY_COMMON_MK)
 endif
 HELP_TITLE := Bot Army Runtime development tasks
-HELP_NOTE_FILE := help-notes.txt
 
 # Override release targets for libraries to prevent accidental misuse
 release:
