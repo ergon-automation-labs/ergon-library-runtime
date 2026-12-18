@@ -3,35 +3,15 @@
 SCRIPTS_DIRECTORY ?= $(abspath $(CURDIR)/../scripts)
 
 
-help:
-	@echo "Bot Army Runtime development tasks"
-	@echo ""
-	@echo "Usage: make [target]"
-	@echo ""
-	@echo "Targets:"
-	@echo "  install        Install dependencies (npm + mix + install git hooks)"
-	@echo "  setup-hooks    Install git hooks for pre-push validation"
-	@echo "  compile        Compile the project"
-	@echo "  test           Run all tests"
-	@echo "  test-watch     Run tests in watch mode"
-	@echo "  lint           Run Credo linter"
-	@echo "  format         Format code with Elixir formatter"
-	@echo "  format-check   Check code formatting"
-	@echo "  dialyze        Run Dialyzer type checker"
-	@echo "  check          Run all checks (compile + lint + test)"
-	@echo "  docs           Generate documentation"
-	@echo "  clean          Clean build artifacts"
-	@echo "  db-setup       Create and migrate test database"
-	@echo "  db-drop        Drop test database"
-	@echo "  health-check   Query all bot health endpoints (NATS dev port 4223)"
 
-install: setup-hooks
+##@ Targets
+install: setup-hooks ## Install dependencies (npm + mix + install git hooks)
 	$(MIX) deps.get
 
 _compile-impl:
 	$(MIX) compile
 
-test:
+test: ## Run all tests
 	$(MIX) test
 
 test-handlers:
@@ -49,42 +29,42 @@ test-integration:
 test-full:
 	$(MIX) test --include integration --include nats_live --trace
 
-test-watch:
+test-watch: ## Run tests in watch mode
 	$(MIX) test.watch
 
-lint:
+lint: ## Run Credo linter
 	$(MIX) credo --only warning
 
-format:
+format: ## Format code with Elixir formatter
 	$(MIX) format
 
-format-check:
+format-check: ## Check code formatting
 	$(MIX) format --check-formatted
 
-dialyze:
+dialyze: ## Run Dialyzer type checker
 	$(MIX) dialyzer
 
-check: compile lint test
+check: compile lint test ## Run all checks (compile + lint + test)
 
-docs:
+docs: ## Generate documentation
 	$(MIX) docs
 
-clean:
+clean: ## Clean build artifacts
 	$(MIX) clean
 	rm -rf _build
 
-db-setup:
+db-setup: ## Create and migrate test database
 	$(MIX) ecto.create
 	$(MIX) ecto.migrate
 
-db-drop:
+db-drop: ## Drop test database
 	$(MIX) ecto.drop
 
 # Bot names for health checks
 BOTS := gtd job_applications llm fitness chore terrain learning advocacy sre claude_bridge calendar notification_router context_broker synapse job_scheduler
 
 # Query all bot health endpoints via NATS dev server
-health-check:
+health-check: ## Query all bot health endpoints (NATS dev port 4223)
 	@echo "Bot Army Health Check (NATS dev port 4223)"
 	@echo "============================================="
 	@for bot in $(BOTS); do \
@@ -106,6 +86,8 @@ $(warning bot_army_infra not found at $(BOT_ARMY_COMMON_MK) - shared targets una
 else
 include $(BOT_ARMY_COMMON_MK)
 endif
+HELP_TITLE := Bot Army Runtime development tasks
+HELP_NOTE_FILE := help-notes.txt
 
 # Override release targets for libraries to prevent accidental misuse
 release:
