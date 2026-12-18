@@ -19,7 +19,9 @@ defmodule BotArmyLibraryRuntime.Progress do
   Record that `worker` just made progress. Never raises and never blocks.
 
   Options: `:queue_depth` (non-negative integer of work still waiting; the last known depth is
-  kept when omitted), `:at` (DateTime).
+  kept when omitted), `:at` (DateTime), `:cadence_seconds` (positive integer: the longest gap this
+  worker should ever go between touches; the last declared value is kept when omitted). A worker
+  that declares a cadence is judged against it by `make stuck-check`, even with nothing waiting.
   """
   @spec touch(atom() | String.t(), keyword()) :: :ok
   def touch(worker, opts \\ []) when is_atom(worker) or is_binary(worker) do
@@ -31,7 +33,12 @@ defmodule BotArmyLibraryRuntime.Progress do
         do: valid_depth(Keyword.get(opts, :queue_depth)),
         else: current(name).queue_depth
 
-    :ets.insert(@table, {name, %{at: at, queue_depth: queue_depth}})
+    cadence =
+      if Keyword.has_key?(opts, :cadence_seconds),
+        do: valid_cadence(Keyword.get(opts, :cadence_seconds)),
+        else: current(name).cadence_seconds
+
+    :ets.insert(@table, {name, %{at: at, queue_depth: queue_depth, cadence_seconds: cadence}})
     :ok
   rescue
     ArgumentError -> :ok
@@ -100,18 +107,26 @@ defmodule BotArmyLibraryRuntime.Progress do
   defp current(name) do
     case :ets.lookup(@table, name) do
       [{^name, entry}] -> entry
-      [] -> %{at: nil, queue_depth: nil}
+      [] -> %{at: nil, queue_depth: nil, cadence_seconds: nil}
     end
   end
 
   defp workers(rows) do
-    Map.new(rows, fn {name, %{at: at, queue_depth: depth}} ->
-      {name, %{"last_progress_at" => DateTime.to_iso8601(at)} |> put_worker_depth(depth)}
+    Map.new(rows, fn {name, %{at: at, queue_depth: depth} = entry} ->
+      worker =
+        %{"last_progress_at" => DateTime.to_iso8601(at)}
+        |> put_worker_depth(depth)
+        |> put_cadence(entry.cadence_seconds)
+
+      {name, worker}
     end)
   end
 
   defp put_worker_depth(map, nil), do: map
   defp put_worker_depth(map, depth), do: Map.put(map, "queue_depth", depth)
+
+  defp put_cadence(map, nil), do: map
+  defp put_cadence(map, seconds), do: Map.put(map, "cadence_seconds", seconds)
 
   defp put_depth(map, rows) do
     case for({_name, %{queue_depth: d}} <- rows, is_integer(d), do: d) do
@@ -122,4 +137,7 @@ defmodule BotArmyLibraryRuntime.Progress do
 
   defp valid_depth(value) when is_integer(value) and value >= 0, do: value
   defp valid_depth(_value), do: nil
+
+  defp valid_cadence(value) when is_integer(value) and value > 0, do: value
+  defp valid_cadence(_value), do: nil
 end

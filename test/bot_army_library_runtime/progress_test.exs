@@ -105,6 +105,33 @@ defmodule BotArmyLibraryRuntime.ProgressTest do
     refute Map.has_key?(Progress.snapshot(), "queue_depth")
   end
 
+  test "a declared cadence rides on the worker, not on the top level" do
+    Progress.touch(:ingestion, at: ~U[2026-12-18 13:00:00Z], cadence_seconds: 21_600)
+
+    progress = Progress.snapshot()
+    assert progress["workers"]["ingestion"]["cadence_seconds"] == 21_600
+    refute Map.has_key?(progress, "cadence_seconds")
+  end
+
+  test "touch keeps the declared cadence unless it is given a new one" do
+    Progress.touch(:ingestion, at: ~U[2026-12-18 13:00:00Z], cadence_seconds: 60)
+    Progress.touch(:ingestion, at: ~U[2026-12-18 13:01:00Z])
+    assert Progress.snapshot()["workers"]["ingestion"]["cadence_seconds"] == 60
+
+    Progress.touch(:ingestion, at: ~U[2026-12-18 13:02:00Z], cadence_seconds: 120)
+    assert Progress.snapshot()["workers"]["ingestion"]["cadence_seconds"] == 120
+  end
+
+  test "an invalid cadence is dropped, and a worker without one publishes none" do
+    Progress.touch(:a, at: ~U[2026-12-18 13:00:00Z], cadence_seconds: 0)
+    Progress.touch(:b, at: ~U[2026-12-18 13:00:00Z], cadence_seconds: "soon")
+    Progress.touch(:c, at: ~U[2026-12-18 13:00:00Z])
+
+    for worker <- ~w(a b c) do
+      refute Map.has_key?(Progress.snapshot()["workers"][worker], "cadence_seconds")
+    end
+  end
+
   test "touch never raises when the table is gone" do
     sup = BotArmyLibraryRuntime.Supervisor
     :ok = Supervisor.terminate_child(sup, Progress)
