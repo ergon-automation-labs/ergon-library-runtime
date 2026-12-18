@@ -54,6 +54,7 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
     * `:uptime_seconds` — default from `uptime_seconds/0`
     * `:last_event_age_ms` — default `0`
     * `:sequence`, `:dedupe_key`, `:schema_version`
+    * `:version` — `payload.version` (the running release, when the caller knows it)
     * `:progress` — `payload.progress` map; defaults to `Progress.snapshot/0`, which is `nil`
       (no key) until a worker has called `Progress.touch/2`
   """
@@ -100,6 +101,7 @@ defmodule BotArmyLibraryRuntime.SynapseHealth do
         "uptime_seconds" => uptime,
         "last_event_age_ms" => last_age
       }
+      |> maybe_put("version", Keyword.get(opts, :version))
       |> maybe_put("dedupe_key", Keyword.get(opts, :dedupe_key))
       |> maybe_put("sequence", Keyword.get(opts, :sequence))
       |> maybe_put("progress", Keyword.get_lazy(opts, :progress, &Progress.snapshot/0))
