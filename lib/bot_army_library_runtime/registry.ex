@@ -648,6 +648,25 @@ defmodule BotArmyLibraryRuntime.Registry do
 
         {:noreply, state}
 
+      # A beat with no catalogue: the publisher said only that it is alive.
+      # Honouring it for an entry we already hold keeps that bot in the fleet
+      # view; it can never invent one, because identity comes from a catalogue
+      # announce. This clause is what lets a later publisher stop shipping every
+      # subject record on every tick without evicting peers that have not
+      # upgraded yet — the fleet runs 50 different live library versions, so the
+      # consumer has to learn tolerance before any producer can rely on it.
+      {:ok, %{"bot_name" => bot_name} = payload} when is_binary(bot_name) ->
+        heartbeat_at = Map.get(payload, "heartbeat_at", System.system_time(:millisecond))
+
+        state =
+          if Map.has_key?(state.bots, bot_name) do
+            renew_local_entry(state, bot_name, heartbeat_at)
+          else
+            state
+          end
+
+        {:noreply, state}
+
       {:ok, _} ->
         {:noreply, state}
 
@@ -806,11 +825,19 @@ defmodule BotArmyLibraryRuntime.Registry do
   @doc false
   # The presence payload the rest of the fleet reads. Pure so the declaring side
   # is testable without a broker, like presence_announce_due?/3.
-  def presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms) do
+  #
+  # `:catalog` carries the descriptions; `:beat` does not. The fleet announces
+  # its whole subject catalogue every presence tick, and every bot subscribes to
+  # that subject, so the payload shape is the largest single term in bus traffic.
+  # Measured 2026-12-17: 56 bots, 284 announces per minute, 864 KB encoded, of
+  # which `description` alone was 330 KB (38%) — against 5,070 subject records
+  # whose descriptions had not changed since the previous announce.
+  def presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms, mode \\ :catalog) do
     %{
       "bot_name" => bot_name,
       "version" => version,
-      "subjects" => subjects |> declaring_presence_publish() |> Enum.map(&format_subject/1),
+      "subjects" =>
+        subjects |> declaring_presence_publish() |> Enum.map(&format_subject(&1, mode)),
       "heartbeat_at" => heartbeat_at_unix_ms
     }
   end
@@ -831,13 +858,27 @@ defmodule BotArmyLibraryRuntime.Registry do
   defp subject_name(subject) when is_binary(subject), do: subject
   defp subject_name(_), do: nil
 
-  defp format_subject(subject) do
+  # Two shapes, and the difference is measured. `:catalog` is the full record a
+  # bot owes its peers when its declarations change. `:beat` is the same record
+  # without the `description` prose. Every consumer back to the oldest running
+  # library (0.14.31, `normalize_subject_record/1`) defaults a missing
+  # description to "", so a beat is a strictly smaller message that still
+  # carries everything a caller decides on: subject, type, timeout, required
+  # fields, capabilities, schema. Only the human sentence is missing, and it is
+  # static between deploys.
+  defp format_subject(subject), do: format_subject(subject, :catalog)
+
+  defp format_subject(subject, _mode) when not is_map(subject), do: subject
+
+  defp format_subject(subject, mode) do
     base = %{
       "subject" => subject.subject,
       "type" => Atom.to_string(subject.type),
       "description" => Map.get(subject, :description, ""),
       "timeout_ms" => Map.get(subject, :timeout_ms, 5000)
     }
+
+    base = if mode == :beat, do: Map.delete(base, "description"), else: base
 
     base =
       if Map.get(subject, :capabilities) do
@@ -1352,18 +1393,25 @@ defmodule BotArmyLibraryRuntime.Registry do
     end
   end
 
-  # Announce a bot's presence, at most once per `presence_min_interval_ms`
-  # unless its version/subjects actually changed.
+  # Announce a bot's presence: a catalogue announce when the bot's version or
+  # declarations changed, a smaller beat otherwise, and never faster than
+  # `presence_min_interval_ms`.
   #
-  # Measured live 2026-10-19 on the production bus: `bot_army.registry.presence`
-  # carried ~140 messages/s of ~2 KB payload (~280 KB/s, 98% of all fleet
-  # traffic), 3–8 byte-identical copies of a single `heartbeat_at`, and up to
-  # 24 distinct announces per second from one bot whose own timers fire every
-  # 20 s. Whatever the caller-side loop was, the registry is the one component
-  # that decides how much presence traffic exists — so the bound belongs here:
-  # a bot cannot announce faster than this, and an unchanged bot re-announcing
-  # inside the window publishes nothing at all. Semantics are untouched (the
-  # sweep allows 40 s of silence; the cadence is 20 s).
+  # Two measurements, eight weeks apart, both pointing at this function.
+  #
+  # 2026-10-19: `bot_army.registry.presence` carried ~140 messages/s of ~2 KB
+  # payload (~280 KB/s, 98% of all fleet traffic), 3-8 byte-identical copies of
+  # a single `heartbeat_at`, and up to 24 distinct announces/s from one bot
+  # whose own timers fire every 20 s. That is why the anti-storm floor exists.
+  #
+  # 2026-12-17: 56 bots, 284 announces/min, 5,070 subject records, 864 KB
+  # encoded per minute, `description` alone 330 KB (38%) — and 94% of every
+  # delivery on the bus was this subject fanned out to its 64 subscribers. The
+  # floor alone could not fix that: 5 s is shorter than the 20 s rebroadcast, so
+  # every tick published, and every publish carried prose that had not changed
+  # since the last one. Hence the second rule — unchanged bots beat on the
+  # rebroadcast cadence, and a beat carries no description. Liveness still has a
+  # 2x margin (sweep 40 s, cadence 20 s).
   defp announce_presence(state, bot_name, now_unix_ms) do
     case Map.fetch(state.bots, bot_name) do
       {:ok, entry} ->
@@ -1371,10 +1419,26 @@ defmodule BotArmyLibraryRuntime.Registry do
         fingerprint = {entry.version, Enum.map(entry.subjects, &subject_fingerprint/1)}
         last_ms = Map.get(state.last_announced_ms, bot_name)
         last_fingerprint = Map.get(state.last_announced_fingerprint, bot_name)
+        changed? = last_fingerprint != fingerprint
 
-        if last_fingerprint != fingerprint or
-             presence_announce_due?(last_ms, now_mono, state.presence_min_interval_ms) do
-          broadcast_presence(state, bot_name, entry.subjects, entry.version, now_unix_ms)
+        mode =
+          presence_announce_mode(
+            changed?,
+            last_ms,
+            now_mono,
+            state.presence_min_interval_ms,
+            state.presence_rebroadcast_ms
+          )
+
+        if mode do
+          broadcast_presence(
+            state,
+            bot_name,
+            entry.subjects,
+            entry.version,
+            now_unix_ms,
+            mode
+          )
 
           %{
             state
@@ -1400,6 +1464,21 @@ defmodule BotArmyLibraryRuntime.Registry do
     now_ms - last_ms >= min_interval_ms
   end
 
+  @doc false
+  # Which announce a tick owes, if any. Pure, like presence_announce_due?/3, so
+  # the ladder can be checked without a broker.
+  #
+  #   * changed and past the anti-storm floor  -> :catalog (descriptions included)
+  #   * unchanged and past the rebroadcast cadence -> :beat (no descriptions)
+  #   * otherwise -> nil
+  def presence_announce_mode(changed?, last_ms, now_ms, min_interval_ms, cadence_ms) do
+    cond do
+      changed? and presence_announce_due?(last_ms, now_ms, min_interval_ms) -> :catalog
+      not changed? and presence_announce_due?(last_ms, now_ms, cadence_ms) -> :beat
+      true -> nil
+    end
+  end
+
   defp subject_fingerprint(subject) when is_map(subject) do
     {Map.get(subject, :subject, Map.get(subject, "subject")),
      Map.get(subject, :type, Map.get(subject, "type"))}
@@ -1407,12 +1486,12 @@ defmodule BotArmyLibraryRuntime.Registry do
 
   defp subject_fingerprint(subject), do: subject
 
-  defp broadcast_presence(state, bot_name, subjects, version, heartbeat_at_unix_ms) do
-    # Process.alive?/1 rather than a bare state.connection check: a Gnat pid can
+  # Process.alive?/1 rather than a bare state.connection check: a Gnat pid can
+  defp broadcast_presence(state, bot_name, subjects, version, heartbeat_at_unix_ms, mode) do
     # die between the status broadcast and this cast being handled, and
     # Gnat.pub/3 on a dead pid raises an exit that would take the Registry down.
     if state.connection && Process.alive?(state.connection) do
-      payload = presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms)
+      payload = presence_payload(bot_name, subjects, version, heartbeat_at_unix_ms, mode)
 
       case Jason.encode(payload) do
         {:ok, body} ->
