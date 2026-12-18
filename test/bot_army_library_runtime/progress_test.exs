@@ -65,6 +65,46 @@ defmodule BotArmyLibraryRuntime.ProgressTest do
     refute Map.has_key?(envelope(progress: nil)["payload"], "progress")
   end
 
+  test "depth alone reports no progress, so a bot that never finished anything stays LIVE" do
+    assert :ok = Progress.depth(:lane, 5)
+    assert Progress.snapshot() == nil
+    refute Map.has_key?(envelope()["payload"], "progress")
+  end
+
+  test "depth moves the queue without moving the time: a pile-up behind a hung worker is visible" do
+    Progress.touch(:lane, at: ~U[2026-12-18 13:00:00Z], queue_depth: 0)
+    Progress.depth(:lane, 7)
+
+    progress = Progress.snapshot()
+    assert progress["last_progress_at"] == "2026-12-18T13:00:00Z"
+    assert progress["queue_depth"] == 7
+    assert progress["workers"]["lane"]["queue_depth"] == 7
+  end
+
+  test "touch keeps the last known depth unless it is given one" do
+    Progress.depth(:lane, 3)
+    Progress.touch(:lane, at: ~U[2026-12-18 13:00:00Z])
+    assert Progress.snapshot()["queue_depth"] == 3
+
+    Progress.touch(:lane, at: ~U[2026-12-18 13:01:00Z], queue_depth: 0)
+    assert Progress.snapshot()["queue_depth"] == 0
+  end
+
+  test "a depth from a worker that never touched still counts in the total" do
+    Progress.touch(:a, at: ~U[2026-12-18 13:00:00Z], queue_depth: 1)
+    Progress.depth(:b, 4)
+
+    progress = Progress.snapshot()
+    assert progress["queue_depth"] == 5
+    assert Map.keys(progress["workers"]) == ["a"]
+  end
+
+  test "an invalid depth is dropped, never guessed" do
+    Progress.touch(:a, at: ~U[2026-12-18 13:00:00Z])
+    Progress.depth(:a, -3)
+    refute Map.has_key?(Progress.snapshot(), "queue_depth")
+  end
+
   test "touch never raises when the table is gone" do
     sup = BotArmyLibraryRuntime.Supervisor
     :ok = Supervisor.terminate_child(sup, Progress)
