@@ -8,6 +8,8 @@ defmodule BotArmyLibraryRuntime.Ecto.RuntimeDbConfigTest do
     BOT_ARMY_TESTBOT_DB_NAME BOT_ARMY_TESTBOT_DB_HOST BOT_ARMY_TESTBOT_DB_PORT
     BOT_ARMY_TESTBOT_DB_USER BOT_ARMY_TESTBOT_DB_PASSWORD BOT_ARMY_TESTBOT_POOL_SIZE
     DATABASE_NAME DATABASE_HOST DATABASE_PORT DATABASE_USER DATABASE_PASSWORD BOT_POOL_SIZE
+    BOT_ARMY_TESTBOT_SERIES_DB_HOST TIMESCALE_NAME TIMESCALE_HOST TIMESCALE_PORT
+    TIMESCALE_USER TIMESCALE_PASSWORD
   )
 
   setup do
@@ -100,6 +102,36 @@ defmodule BotArmyLibraryRuntime.Ecto.RuntimeDbConfigTest do
     test "returns an integer" do
       System.put_env("BOT_POOL_SIZE", "9")
       assert RuntimeDbConfig.pool_size("BOT_ARMY_TESTBOT", 7) === 9
+    end
+  end
+
+  describe "resolve/2 with generic:" do
+    test "the middle tier is the named cluster, not DATABASE_*" do
+      # The defect this prevents: a second repo falling through to DATABASE_HOST and
+      # writing time series into the OLTP server, where they would be rows, not an error.
+      System.put_env("DATABASE_HOST", "oltp.example")
+      System.put_env("TIMESCALE_HOST", "series.example")
+      System.put_env("TIMESCALE_PORT", "30001")
+
+      result = RuntimeDbConfig.resolve("BOT_ARMY_TESTBOT_SERIES", generic: "TIMESCALE", port: 30001)
+
+      assert result[:hostname] == "series.example"
+      assert result[:port] == 30001
+    end
+
+    test "the bot-specific tier still wins over the named cluster" do
+      System.put_env("TIMESCALE_HOST", "series.example")
+      System.put_env("BOT_ARMY_TESTBOT_SERIES_DB_HOST", "this-bot.example")
+
+      result = RuntimeDbConfig.resolve("BOT_ARMY_TESTBOT_SERIES", generic: "TIMESCALE")
+
+      assert result[:hostname] == "this-bot.example"
+    end
+
+    test "an unnamed cluster changes nothing for every other bot" do
+      System.put_env("DATABASE_HOST", "oltp.example")
+
+      assert RuntimeDbConfig.resolve("BOT_ARMY_TESTBOT")[:hostname] == "oltp.example"
     end
   end
 end

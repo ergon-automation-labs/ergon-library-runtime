@@ -8,6 +8,18 @@ defmodule BotArmyLibraryRuntime.Ecto.RuntimeDbConfig do
        `launchd.plist.j2` template actually provisions today
     3. the `defaults:` keyword passed in, or a hardcoded fallback
 
+  A bot with a **second** database (the time-series cluster, a reporting replica) passes
+  `generic:` to name the middle tier after that cluster instead:
+
+    RuntimeDbConfig.resolve("BOT_ARMY_FITNESS_SERIES", generic: "TIMESCALE", port: 30001)
+    # 1. BOT_ARMY_FITNESS_SERIES_DB_HOST
+    # 2. TIMESCALE_HOST
+    # 3. localhost
+
+  The middle tier is *not* `DATABASE_HOST` there, and that is the whole point of the
+  option: a falling-through bot would point its series repo at the OLTP server and write
+  beats into the wrong database, where they would look like rows rather than an error.
+
   Every bot's `runtime.exs` used to hand-roll this `||` chain per field, and
   the chains drifted: dispatcher's checked the bot-specific name for
   `database` but skipped straight to the generic name for `hostname`/`port`,
@@ -38,22 +50,32 @@ defmodule BotArmyLibraryRuntime.Ecto.RuntimeDbConfig do
   `prefix` is the bot's env var namespace, e.g. `"BOT_ARMY_DISPATCHER"` (no
   trailing underscore). `defaults` overrides the built-in fallback for any
   field; unset fields fall back to `localhost` / port `5432` / `postgres`.
+  `generic:` (a keyword option, not a field) replaces the fleet-wide tier's
+  `DATABASE` prefix, for a bot's second database.
   """
-  def resolve(prefix, defaults \\ []) do
+  def resolve(prefix, opts \\ []) do
+    {generic, defaults} = Keyword.pop(opts, :generic, "DATABASE")
+
     [
       database:
         env(
           prefix,
           "DB_NAME",
-          "DATABASE_NAME",
+          "#{generic}_NAME",
           default(defaults, :database, prefix |> String.downcase())
         ),
       hostname:
-        env(prefix, "DB_HOST", "DATABASE_HOST", default(defaults, :hostname, "localhost")),
-      port: env(prefix, "DB_PORT", "DATABASE_PORT", default(defaults, :port, 5432)) |> to_int(),
-      username: env(prefix, "DB_USER", "DATABASE_USER", default(defaults, :username, "postgres")),
+        env(prefix, "DB_HOST", "#{generic}_HOST", default(defaults, :hostname, "localhost")),
+      port: env(prefix, "DB_PORT", "#{generic}_PORT", default(defaults, :port, 5432)) |> to_int(),
+      username:
+        env(prefix, "DB_USER", "#{generic}_USER", default(defaults, :username, "postgres")),
       password:
-        env(prefix, "DB_PASSWORD", "DATABASE_PASSWORD", default(defaults, :password, "postgres"))
+        env(
+          prefix,
+          "DB_PASSWORD",
+          "#{generic}_PASSWORD",
+          default(defaults, :password, "postgres")
+        )
     ]
   end
 
